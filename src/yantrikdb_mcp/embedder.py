@@ -2,9 +2,11 @@
 
 v0.7.0+ supports three backends:
 
-1. **Bundled** (default for new English installs) — engine ships its own
-   potion-base-2M Rust embedder (64 dim). ~80 ms cold start, no extra
-   Python deps. Use via `YantrikDB.with_default(db_path)`.
+1. **Bundled** (default for new installs) — the engine's `with_default()`.
+   An existing store keeps its dimension. A new store gets the engine
+   default, potion-base-8M (256 dim, ~28 MB one-time download) on engine
+   >=0.15, or the potion-base-2M Rust embedder bundled in the wheel (64 dim,
+   ~80 ms cold start) when offline. No extra Python deps.
 
 2. **ONNX MiniLM-L6-v2** (legacy / opt-in) — 384-dim, higher English
    recall quality. Requires `pip install yantrikdb-mcp[onnx]`.
@@ -435,8 +437,9 @@ def load_engine(db_path: str | os.PathLike, model_name: str = "all-MiniLM-L6-v2"
     1. `YANTRIKDB_EMBEDDER` env var: "auto" (default), "bundled", "onnx",
        "multilingual", or "named:<model>".
     2. In auto mode: `resolve_auto_backend` reads the store — new/empty DB →
-       engine bundled 64-dim; otherwise the recorded embedder, else the
-       stored vector dim, else a refusal. See the module docstring.
+       the engine's `with_default()`; otherwise the recorded embedder, else
+       the stored vector dim, else a refusal (or, with neither a record nor
+       readable vectors, the previous ONNX default). See the module docstring.
 
     Returns the ready-to-use `YantrikDB` instance.
     """
@@ -510,7 +513,11 @@ def load_engine(db_path: str | os.PathLike, model_name: str = "all-MiniLM-L6-v2"
         else:
             t0 = time.time()
             db = YantrikDB.with_default(str(db_path))
-            log.info("YantrikDB opened with bundled embedder in %.2fs", time.time() - t0)
+            # with_default() keeps an existing store's dimension; a new store
+            # gets the engine default (potion-base-8M, 256 dim), or the bundled
+            # potion-base-2M (64 dim) when the download fails. The binding has
+            # no dimension getter, so name the constructor, not a model.
+            log.info("YantrikDB opened via the engine's with_default() in %.2fs", time.time() - t0)
             return db
 
     # Multilingual: engine downloads the model on first use, no Python deps.
@@ -539,7 +546,7 @@ def load_engine(db_path: str | os.PathLike, model_name: str = "all-MiniLM-L6-v2"
                 "ONNX embedder requested but optional deps not installed.\n"
                 "  Install with:  pip install 'yantrikdb-mcp[onnx]'\n"
                 "  Or set YANTRIKDB_EMBEDDER=bundled to use the engine's "
-                "built-in embedder (64 dim — note: existing 384-dim DBs will "
+                "default embedder (note: existing 384-dim DBs will "
                 "not recall properly with the bundled embedder)."
             )
             if has_data:
