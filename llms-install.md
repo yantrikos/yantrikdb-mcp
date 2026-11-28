@@ -74,11 +74,11 @@ it by pointing `command` at the absolute path of the installed script.
 | Variable | Default | What it changes |
 |---|---|---|
 | `YANTRIKDB_DB_PATH` | `~/.yantrikdb/memory.db` | Where the SQLite database lives |
-| `YANTRIKDB_EMBEDDER` | `auto` | `bundled` (64-dim, default), `onnx` (384-dim, needs `pip install 'yantrikdb-mcp[onnx]'`), `multilingual` (256-dim) |
+| `YANTRIKDB_EMBEDDER` | `auto` | `auto` reopens an existing database on the embedder that built it, and opens a new one on the engine's default (potion-base-8M, 256-dim, ~28 MB one-time download; the bundled 64-dim potion-base-2M when offline). Overrides: `bundled` (the engine default, as above), `onnx` (384-dim, needs `pip install 'yantrikdb-mcp[onnx]'`), `multilingual` (256-dim) |
 | `YANTRIKDB_NAMESPACE` | `default` | Namespace records are written to |
 
 The `[onnx]` extra adds roughly 150 MB of install. Do not install it by
-default — the bundled embedder needs no native ML dependencies.
+default — the engine's own embedders need no native ML dependencies.
 
 ## Uninstall
 

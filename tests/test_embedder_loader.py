@@ -7,7 +7,11 @@ by the legacy backend integration tests + manual smoke).
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -96,16 +100,15 @@ def test_onnx_missing_deps_raises_helpful_error(tmp_path: Path, monkeypatch):
     assert "yantrikdb-mcp[onnx]" in str(exc.value)
 
 
-def test_auto_with_existing_data_demands_onnx(tmp_path: Path, monkeypatch):
-    """Auto mode + existing memories + ONNX missing → fail loudly with migration hint."""
-    # Build a DB that probes as having memories.
-    from yantrikdb import YantrikDB
-
+def test_auto_with_unrecorded_384_store_demands_onnx(tmp_path: Path, monkeypatch):
+    """Auto mode + memories with no recorded embedder at 384 dim (what the
+    ONNX path writes) + ONNX missing → fail loudly with migration hint."""
     db_path = tmp_path / "legacy.db"
-    db = YantrikDB.with_default(str(db_path))
-    db.record_text("legacy memory")
-    del db
-    assert embedder_mod.db_has_memories(db_path) is True
+    _store_with_foreign_vectors(db_path, 384)
+    probe = embedder_mod.probe_store(db_path)
+    assert probe["has_memories"] is True
+    assert probe["embedder_name"] is None
+    assert probe["vector_dim"] == 384
 
     monkeypatch.delenv("YANTRIKDB_EMBEDDER", raising=False)
     monkeypatch.setattr(embedder_mod, "_onnx_deps_available", lambda: False)
@@ -115,6 +118,273 @@ def test_auto_with_existing_data_demands_onnx(tmp_path: Path, monkeypatch):
     msg = str(exc.value)
     assert "Existing DB" in msg
     assert "yantrikdb-mcp[onnx]" in msg
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Auto mode reads the store (meta.embedder_name, else vector dim)
+# ─────────────────────────────────────────────────────────────────────
+
+# Built with the stdlib sqlite3 in a CHILD process, like the probe itself:
+# the engine's SQLite and the stdlib one must never share a process on a store.
+_FIXTURE_CODE = textwrap.dedent(
+    """
+    import json, sqlite3, sys
+    path, spec = sys.argv[1], json.loads(sys.argv[2])
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    tier_col = "storage_tier TEXT NOT NULL DEFAULT 'hot', " if spec["tier"] else ""
+    c.execute(
+        "CREATE TABLE memories (rid TEXT PRIMARY KEY, "
+        "tombstoned INTEGER NOT NULL DEFAULT 0, " + tier_col + "embedding BLOB)"
+    )
+    for k, v in spec["meta"].items():
+        c.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (k, v))
+    for i, (tier, nbytes) in enumerate(spec["rows"]):
+        blob = bytes(nbytes)
+        if spec["tier"]:
+            c.execute(
+                "INSERT INTO memories (rid, storage_tier, embedding) VALUES (?, ?, ?)",
+                (f"r{i}", tier, blob),
+            )
+        else:
+            c.execute("INSERT INTO memories (rid, embedding) VALUES (?, ?)", (f"r{i}", blob))
+    c.commit()
+    c.close()
+    """
+)
+
+
+def _fixture_store(path: Path, *, meta=None, rows=(), tier=True) -> Path:
+    """A minimal store: `meta` key/values plus memories rows of (tier, blob bytes)."""
+    spec = {"meta": meta or {}, "rows": [list(r) for r in rows], "tier": tier}
+    subprocess.run(
+        [sys.executable, "-I", "-c", _FIXTURE_CODE, str(path), json.dumps(spec)],
+        check=True,
+        timeout=30,
+    )
+    return path
+
+
+def _hot(dim: int, n: int = 3):
+    return [("hot", dim * 4)] * n
+
+
+def _auto(path: Path) -> str:
+    return embedder_mod.resolve_auto_backend(embedder_mod.probe_store(path))[0]
+
+
+def test_auto_recorded_multilingual_store_picks_multilingual(tmp_path: Path):
+    """The reported bug: a multilingual store opened with the env var unset
+    was mapped to ONNX 384, and every write failed with a dim mismatch."""
+    path = _fixture_store(
+        tmp_path / "ml.db",
+        meta={"embedder_name": "potion-multilingual-128M", "embedder_dim": "256"},
+        rows=_hot(256),
+    )
+    assert _auto(path) == "multilingual"
+
+
+def test_auto_routes_recorded_multilingual_through_load_engine(
+    tmp_path: Path, monkeypatch, caplog
+):
+    """load_engine follows the resolution and logs why (no model download)."""
+    path = _fixture_store(
+        tmp_path / "ml.db",
+        meta={"embedder_name": "potion-multilingual-128M", "embedder_dim": "256"},
+        rows=_hot(256),
+    )
+    calls = []
+
+    def fake_open(YantrikDB, db_path, model, dim, has_data, selector):
+        calls.append((model, dim, has_data, selector))
+        return "opened"
+
+    monkeypatch.setattr(embedder_mod, "_open_registry_store", fake_open)
+    monkeypatch.delenv("YANTRIKDB_EMBEDDER", raising=False)
+    with caplog.at_level("INFO", logger="yantrikdb.mcp"):
+        assert embedder_mod.load_engine(path) == "opened"
+    assert calls == [("potion-multilingual-128M", 256, True, "multilingual")]
+    assert any(
+        "records embedder potion-multilingual-128M" in r.message and "multilingual" in r.message
+        for r in caplog.records
+    )
+
+
+def test_auto_recorded_registry_model_picks_named(tmp_path: Path, monkeypatch):
+    path = _fixture_store(
+        tmp_path / "b8.db",
+        meta={"embedder_name": "potion-base-8M", "embedder_dim": "256"},
+        rows=_hot(256),
+    )
+    assert _auto(path) == "named:potion-base-8M"
+
+    calls = []
+    monkeypatch.setattr(
+        embedder_mod,
+        "_open_registry_store",
+        lambda YantrikDB, db_path, model, dim, has_data, selector: calls.append((model, dim)),
+    )
+    monkeypatch.delenv("YANTRIKDB_EMBEDDER", raising=False)
+    monkeypatch.delenv("YANTRIKDB_EMBEDDING_DIM", raising=False)
+    embedder_mod.load_engine(path)
+    assert calls == [("potion-base-8M", 256)]
+
+
+def test_auto_recorded_bundled_store_picks_bundled(tmp_path: Path):
+    path = _fixture_store(
+        tmp_path / "b2.db",
+        meta={"embedder_name": "potion-base-2M", "embedder_dim": "64"},
+        rows=_hot(64),
+    )
+    assert _auto(path) == "bundled"
+
+
+def test_auto_recorded_name_contradicted_by_vectors_uses_vector_dim(tmp_path: Path, caplog):
+    """The engine's rule: stored vectors outrank the recorded identity. A real
+    production store recorded potion-base-2M over 384-dim MiniLM vectors."""
+    path = _fixture_store(
+        tmp_path / "liar.db",
+        meta={"embedder_name": "potion-base-2M", "embedder_dim": "64"},
+        rows=_hot(384),
+    )
+    with caplog.at_level("WARNING", logger="yantrikdb.mcp"):
+        assert _auto(path) == "onnx"
+    assert any("ignoring the recorded identity" in r.message for r in caplog.records)
+
+    path = _fixture_store(
+        tmp_path / "liar256.db",
+        meta={"embedder_name": "potion-base-2M", "embedder_dim": "64"},
+        rows=_hot(256),
+    )
+    with pytest.raises(RuntimeError, match="named:potion-base-8M"):
+        _auto(path)
+
+
+def test_auto_reopens_a_real_with_default_store(tmp_path: Path, monkeypatch):
+    """Whatever the engine's with_default() wrote (potion-base-8M on engine
+    >=0.15 when it can download, else the bundled potion-base-2M) is recorded,
+    and auto reopens it on that model. Before the fix any such store was
+    forced onto ONNX 384."""
+    from yantrikdb import YantrikDB
+
+    db_path = tmp_path / "default.db"
+    db = YantrikDB.with_default(str(db_path))
+    db.record_text("the deploy key for node4 is id_deploy")
+    db.close()
+    del db
+
+    probe = embedder_mod.probe_store(db_path)
+    expected = {"potion-base-2M": ("bundled", 64), "potion-base-8M": ("named:potion-base-8M", 256)}
+    assert probe["embedder_name"] in expected
+    choice, dim = expected[probe["embedder_name"]]
+    assert probe["vector_dim"] == dim
+    assert embedder_mod.resolve_auto_backend(probe)[0] == choice
+
+    monkeypatch.delenv("YANTRIKDB_EMBEDDER", raising=False)
+    monkeypatch.delenv("YANTRIKDB_EMBEDDING_DIM", raising=False)
+    monkeypatch.setattr(embedder_mod, "_onnx_deps_available", lambda: False)
+    db = embedder_mod.load_engine(db_path)
+    try:
+        db.record_text("a second memory at the same dim")
+        hits = [h["text"] for h in db.recall(query="deploy key", top_k=1)]
+        assert hits == ["the deploy key for node4 is id_deploy"]
+    finally:
+        db.close()
+
+
+def test_auto_refuses_unknown_recorded_name(tmp_path: Path):
+    path = _fixture_store(
+        tmp_path / "odd.db",
+        meta={"embedder_name": "bge-small-en", "embedder_dim": "384"},
+        rows=_hot(384),
+    )
+    with pytest.raises(RuntimeError) as exc:
+        _auto(path)
+    assert "bge-small-en" in str(exc.value)
+    assert "YANTRIKDB_EMBEDDER" in str(exc.value)
+
+
+def test_auto_unrecorded_384_store_picks_onnx(tmp_path: Path):
+    path = _fixture_store(tmp_path / "onnx.db", rows=_hot(384))
+    assert _auto(path) == "onnx"
+
+
+def test_auto_unrecorded_64_store_picks_bundled(tmp_path: Path):
+    path = _fixture_store(tmp_path / "b64.db", rows=_hot(64))
+    assert _auto(path) == "bundled"
+
+
+def test_auto_refuses_unrecorded_256_store_naming_both(tmp_path: Path):
+    path = _fixture_store(tmp_path / "amb.db", rows=_hot(256))
+    with pytest.raises(RuntimeError) as exc:
+        _auto(path)
+    msg = str(exc.value)
+    assert "YANTRIKDB_EMBEDDER=multilingual" in msg
+    assert "named:potion-base-8M" in msg
+    assert "potion-multilingual-128M" in msg
+
+
+def test_load_engine_refuses_real_unrecorded_256_store(tmp_path: Path, monkeypatch):
+    """Same refusal on a store the engine wrote with caller-supplied vectors."""
+    db_path = tmp_path / "foreign256.db"
+    _store_with_foreign_vectors(db_path, 256)
+    monkeypatch.delenv("YANTRIKDB_EMBEDDER", raising=False)
+    with pytest.raises(RuntimeError) as exc:
+        embedder_mod.load_engine(db_path)
+    assert "YANTRIKDB_EMBEDDER=multilingual" in str(exc.value)
+    assert "named:potion-base-8M" in str(exc.value)
+
+
+def test_auto_refuses_unrecorded_unusual_dim(tmp_path: Path):
+    path = _fixture_store(tmp_path / "d100.db", rows=_hot(100))
+    with pytest.raises(RuntimeError) as exc:
+        _auto(path)
+    assert "100-dim" in str(exc.value)
+    assert "YANTRIKDB_EMBEDDER" in str(exc.value)
+
+
+def test_auto_memories_without_vectors_keep_the_previous_onnx_default(tmp_path: Path, caplog):
+    # Nothing recorded and nothing measurable: refusing would stop a store that
+    # opened before this change, so auto keeps the old ONNX default and warns.
+    path = _fixture_store(tmp_path / "novec.db", rows=[("hot", 0)])
+    with caplog.at_level("WARNING", logger="yantrikdb.mcp"):
+        choice = _auto(path)
+    assert choice == "onnx"
+    assert "YANTRIKDB_EMBEDDER" in caplog.text
+
+
+def test_auto_empty_store_picks_bundled(tmp_path: Path):
+    path = _fixture_store(tmp_path / "empty.db")
+    probe = embedder_mod.probe_store(path)
+    assert probe["has_memories"] is False
+    assert embedder_mod.resolve_auto_backend(probe)[0] == "bundled"
+
+
+def test_probe_ignores_cold_rows(tmp_path: Path):
+    """Cold rows are zstd-compressed, so their lengths say nothing about dim,
+    even when they outnumber the hot rows."""
+    path = _fixture_store(tmp_path / "cold.db", rows=_hot(384, 2) + [("cold", 1024)] * 5)
+    assert embedder_mod.probe_store(path)["vector_dim"] == 384
+
+
+def test_probe_uses_most_common_length_without_tier_column(tmp_path: Path):
+    path = _fixture_store(
+        tmp_path / "old.db", rows=_hot(384, 3) + [("hot", 1022), ("hot", 256)], tier=False
+    )
+    assert embedder_mod.probe_store(path)["vector_dim"] == 384
+
+
+def test_probe_treats_unreadable_file_as_unknown(tmp_path: Path):
+    path = tmp_path / "garbage.db"
+    path.write_bytes(b"not a sqlite database" * 100)
+    probe = embedder_mod.probe_store(path)
+    assert probe == {
+        "has_memories": False,
+        "embedder_name": None,
+        "embedder_dim": None,
+        "vector_dim": None,
+    }
+    assert embedder_mod.resolve_auto_backend(probe)[0] == "bundled"
 
 
 # ─────────────────────────────────────────────────────────────────────

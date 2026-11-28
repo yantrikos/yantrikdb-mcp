@@ -25,7 +25,7 @@ Works with Claude Code, Cursor, Windsurf, [Hermes Agent](docs/hermes.md), [Prime
 | **Install** | `pip install yantrikdb-mcp` |
 | **Works with** | Claude Code, Cursor, Windsurf, Continue, Claude Desktop, [Hermes Agent](docs/hermes.md), [Prime Agent](docs/prime-agent.md), any MCP client |
 | **Storage** | Local SQLite at `~/.yantrikdb/memory.db` (or any path; or HTTP cluster) |
-| **Embedder** | Bundled 64-dim Rust embedder (default), 384-dim ONNX MiniLM (`[onnx]` extra), 256-dim multilingual (101 languages) |
+| **Embedder** | The engine's default for new databases (potion-base-8M, 256-dim, downloaded on first use; the bundled 64-dim potion-base-2M when offline), 384-dim ONNX MiniLM (`[onnx]` extra), 256-dim multilingual (101 languages) |
 | **Tools** | 21 — remember, recall, forget, correct, think, memory, graph, conflict, trigger, session, temporal, procedure, category, personality, stats, skill, gaps, conversation, task, pack, atlas |
 | **License** | MIT (engine: Apache-2.0) |
 | **Privacy** | All data on your machine. No telemetry. No external services. |
@@ -33,8 +33,9 @@ Works with Claude Code, Cursor, Windsurf, [Hermes Agent](docs/hermes.md), [Prime
 ## Install
 
 ```bash
-# Default — uses the engine's bundled 64-dim embedder. ~15-22 MB install
-# (varies by platform), ~80 ms cold start, no native ML deps.
+# Default — ~15-22 MB install (varies by platform), no native ML deps. A new
+# database uses the engine's default embedder: potion-base-8M (256-dim), a
+# one-time ~28 MB download, or the bundled 64-dim potion-base-2M when offline.
 pip install yantrikdb-mcp
 
 # Optional: higher-quality 384-dim ONNX MiniLM-L6-v2 embedder (~150 MB install).
@@ -53,8 +54,8 @@ Add Marketplace -> Import from Repo instead). Not yet in Cursor's curated
 marketplace — this is the direct-import path, no review needed.
 
 > **Upgrading from v0.5.x?** Your existing database stays at 384 dim — install
-> the `[onnx]` extra to keep using it transparently. New installs default to
-> the lean bundled embedder. v0.7.0+ pins the engine migration fix automatically.
+> the `[onnx]` extra to keep using it transparently. New installs use the
+> engine's default embedder. v0.7.0+ pins the engine migration fix automatically.
 > See [Embedder backends](#embedder-backends) below.
 
 ## Configure
@@ -157,12 +158,12 @@ Local mode ships three embedders. The MCP picks one automatically; override with
 
 | Backend | Dim | Cold start | Install size | Language coverage | When it's used |
 |---|---|---|---|---|---|
-| `bundled` (engine default) | 64 | ~80 ms | ~15-22 MB | English-only | New / empty databases (auto-selected) |
+| `bundled` (engine default, `with_default()`) | 256 on a new database (potion-base-8M); 64 when offline, or on an existing 64-dim database (potion-base-2M, bundled in the wheel) | ~80 ms at 64; one-time ~28 MB download at 256 | ~15-22 MB pip (+ ~28 MB model cache at 256) | English-only | New / empty databases (auto-selected); existing 64-dim databases |
 | `onnx` (MiniLM-L6-v2) | 384 | ~2 s | ~150 MB | English (higher recall) | Existing pre-v0.6 databases (auto-selected), or when set explicitly |
 | `multilingual` (potion-multilingual-128M) | 256 | ~2 s + ~460 MB download on first use | ~15-22 MB pip + ~500 MB model cache | 101 languages (BGE-M3 tokenizer) | Opt-in only via `YANTRIKDB_EMBEDDER=multilingual` |
 | `named:<model>` (any registry model, e.g. `named:potion-base-32M`) | per model | ~2 s + download on first use | ~15-22 MB pip + model cache | per model | Opt-in only via `YANTRIKDB_EMBEDDER=named:<model>`, starting from a **fresh** database |
 
-**`auto`** (default) reads the SQLite file at `YANTRIKDB_DB_PATH` and picks `onnx` if it already contains memories — preserving recall quality on upgrades — and `bundled` otherwise. **Multilingual is never auto-selected** because its 256-dim vectors are incompatible with existing bundled (64-dim) or ONNX (384-dim) databases. Opt in on a fresh database and keep the setting; that database then reopens normally.
+**`auto`** (default) reads the SQLite file at `YANTRIKDB_DB_PATH`. A new or empty database gets `bundled`, which opens it with the engine's `with_default()`: with engine 0.15 or later that creates it on potion-base-8M (256-dim), or on the bundled potion-base-2M (64-dim) if the model cannot be downloaded. A database with memories is reopened on the embedder that built it: the one the engine recorded in the store (`potion-base-2M` → `bundled`, `potion-multilingual-128M` → `multilingual`, another registry model, including the default `potion-base-8M` → `named:<model>`), or, when nothing is recorded, the one its stored vectors' dimension identifies (384 → `onnx`, 64 → `bundled`). A database with memories but neither a record nor readable vectors keeps the previous default, `onnx`, and logs a warning. When the store can't say — 256-dim vectors with no record could be `multilingual` or `named:potion-base-8M`, and other dimensions or unknown recorded names match nothing — the server refuses to start and tells you which `YANTRIKDB_EMBEDDER` to set, rather than opening at the wrong dimension. Auto never *creates* a multilingual or named database; opt in on a fresh database. After that, the setting can be kept or unset.
 
 Set `YANTRIKDB_EMBEDDER=bundled|onnx|multilingual|named:<model>` to override. If you set `YANTRIKDB_EMBEDDER=onnx` (or auto-detection picks it) without installing the extras, the server fails fast with an install hint:
 
