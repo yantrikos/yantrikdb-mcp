@@ -14,11 +14,23 @@ v0.7.0+ supports three backends:
    downloads the model on first use; no extra Python deps. Requires
    yantrikdb engine v0.7.9+.
 
-Selection is automatic ("auto" — the default):
-  - Existing DB with memories → ONNX 384 (back-compat with prior installs).
-  - New / empty DB → bundled 64 (fast, lean).
-  - Multilingual is opt-in only — never auto-selected (different dim,
-    incompatible with existing DBs).
+Selection is automatic ("auto" — the default). Auto reads the store rather
+than guessing (see `probe_store` / `resolve_auto_backend`):
+  - New / empty DB → "bundled", i.e. the engine's `with_default()` (engine
+    >=0.15 creates new files on potion-base-8M, 256 dim, falling back to the
+    bundled potion-base-2M, 64 dim, when offline).
+  - Existing DB whose `meta.embedder_name` records the model that built it →
+    that model's backend: potion-base-2M → bundled, potion-multilingual-128M
+    → multilingual, another registry model → `named:<model>`. An unknown
+    recorded name is refused. A recorded name whose dim disagrees with the
+    stored vectors is ignored (the engine's own rule: vectors outrank the
+    record), and the vector dim decides instead.
+  - Otherwise the stored hot-row vector dim decides: 384 → ONNX (back-compat
+    with pre-v0.6 installs; the ONNX path never records an identity),
+    64 → bundled. 256 is ambiguous (potion-base-8M and
+    potion-multilingual-128M) and any other or unreadable dim is unknown;
+    both are refused with a message saying which YANTRIKDB_EMBEDDER to set.
+  - Auto never *creates* a multilingual or named store; those are opt-in.
 
 Override with `YANTRIKDB_EMBEDDER=auto|bundled|onnx|multilingual`.
 
@@ -34,6 +46,7 @@ reopen a database the same model built. A database with memories from anything
 else is refused: see `_open_registry_store`.
 """
 
+import json
 import logging
 import os
 import subprocess
@@ -141,12 +154,14 @@ class OnnxEmbedder:
 
 _PROBE_CODE = textwrap.dedent(
     """
-    import sqlite3, sys
+    import json, sqlite3, sys
     p = sys.argv[1]
+    out = {"has_memories": False, "embedder_name": None,
+           "embedder_dim": None, "vector_bytes": None}
     try:
         c = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2.0)
     except Exception:
-        print(0)
+        print(json.dumps(out))
         raise SystemExit(0)
     try:
         for q in (
@@ -155,22 +170,56 @@ _PROBE_CODE = textwrap.dedent(
         ):
             try:
                 if c.execute(q).fetchone():
-                    print(1)
-                    raise SystemExit(0)
-            except sqlite3.OperationalError:
+                    out["has_memories"] = True
+                    break
+            except sqlite3.Error:
                 continue
-        print(0)
+        try:
+            meta = dict(c.execute(
+                "SELECT key, value FROM meta "
+                "WHERE key IN ('embedder_name', 'embedder_dim')"
+            ).fetchall())
+            out["embedder_name"] = meta.get("embedder_name") or None
+            out["embedder_dim"] = meta.get("embedder_dim") or None
+        except sqlite3.Error:
+            pass
+        # Hot rows hold raw little-endian f32 vectors; cold rows are
+        # zstd-compressed (storage_tier = 'cold'), so they are filtered out.
+        # Stores predating the tier column fall back to every row. The most
+        # common length wins, which tolerates a few odd rows.
+        for where in ("AND storage_tier = 'hot'", ""):
+            try:
+                row = c.execute(
+                    "SELECT length(embedding) AS n FROM memories "
+                    "WHERE embedding IS NOT NULL AND length(embedding) > 0 "
+                    "AND length(embedding) % 4 = 0 " + where + " "
+                    "GROUP BY n ORDER BY COUNT(*) DESC, n LIMIT 1"
+                ).fetchone()
+                out["vector_bytes"] = row[0] if row else None
+                break
+            except sqlite3.Error:
+                continue
     finally:
         c.close()
+    print(json.dumps(out))
     """
 )
 
 
-def db_has_memories(db_path: str | os.PathLike) -> bool:
-    """Probe a YantrikDB SQLite file for existing active memories.
+def probe_store(db_path: str | os.PathLike) -> dict:
+    """Read what an existing YantrikDB SQLite file says about itself.
 
-    Returns False for missing/empty/locked files — anything that fails
-    is treated as "no prior data", so we default to the lean path.
+    Returns ``{"has_memories", "embedder_name", "embedder_dim", "vector_dim"}``.
+    ``embedder_name`` / ``embedder_dim`` come from the engine's ``meta`` table
+    (absent on older stores and on stores whose vectors came from a
+    Python-side embedder such as ONNX). ``vector_dim`` is the most common
+    length / 4 among hot rows whose length is a multiple of 4 (cold rows are
+    zstd-compressed and skipped). It is a measurement, not a record: it
+    cross-checks the recorded identity and decides only when that is absent
+    or contradicted.
+
+    Missing/empty/locked/unreadable files, and any probe failure, report
+    "no memories, nothing known", so the caller defaults to the lean path.
 
     The probe runs in a CHILD process on purpose (yantrikdb issue #225,
     CONCURRENCY.md Rule 9): the engine bundles its own SQLite, and the
@@ -179,11 +228,12 @@ def db_has_memories(db_path: str | os.PathLike) -> bool:
     process, so the stdlib connection's unlock releases the engine's. A
     child process is serialised by the kernel, so this stays safe even if
     a caller probes while the engine is open, and this process never
-    loads the stdlib SQLite at all.
+    loads the stdlib SQLite at all. The child opens the file read-only.
     """
+    result = {"has_memories": False, "embedder_name": None, "embedder_dim": None, "vector_dim": None}
     p = Path(db_path)
     if not p.exists() or p.stat().st_size == 0:
-        return False
+        return result
     try:
         out = subprocess.run(
             [sys.executable, "-I", "-c", _PROBE_CODE, str(p)],
@@ -192,10 +242,33 @@ def db_has_memories(db_path: str | os.PathLike) -> bool:
             timeout=15,
             check=False,
         )
-        return out.stdout.strip() == "1"
+        raw = json.loads(out.stdout.strip() or "{}")
     except Exception as e:
-        log.debug("db_has_memories probe failed for %s: %s", p, e)
-        return False
+        log.debug("probe_store failed for %s: %s", p, e)
+        return result
+    if not isinstance(raw, dict):
+        return result
+    result["has_memories"] = raw.get("has_memories") is True
+    name = raw.get("embedder_name")
+    result["embedder_name"] = name if isinstance(name, str) and name.strip() else None
+    try:
+        result["embedder_dim"] = int(raw.get("embedder_dim")) or None
+    except (TypeError, ValueError):
+        result["embedder_dim"] = None
+    nbytes = raw.get("vector_bytes")
+    if isinstance(nbytes, int) and nbytes > 0 and nbytes % 4 == 0:
+        result["vector_dim"] = nbytes // 4
+    return result
+
+
+def db_has_memories(db_path: str | os.PathLike) -> bool:
+    """Probe a YantrikDB SQLite file for existing active memories.
+
+    Returns False for missing/empty/locked files — anything that fails
+    is treated as "no prior data", so we default to the lean path. Runs in
+    a child process; see `probe_store` for why.
+    """
+    return probe_store(db_path)["has_memories"]
 
 
 def _onnx_deps_available() -> bool:
@@ -230,6 +303,82 @@ NAMED_EMBEDDER_DIMS = {
     "potion-base-32M": 512,
     "potion-multilingual-128M": 256,
 }
+
+
+# Engine name of the bundled embedder (engine `BUNDLED_EMBEDDER_NAME`).
+BUNDLED_MODEL = "potion-base-2M"
+BUNDLED_DIM = 64
+ONNX_DIM = 384
+
+
+def resolve_auto_backend(probe: dict) -> tuple[str, str]:
+    """Pick the backend auto mode uses for a probed store.
+
+    Returns ``(choice, reason)`` where choice is ``bundled``, ``onnx``,
+    ``multilingual`` or ``named:<model>``. Raises RuntimeError when the store
+    does not say clearly enough which embedder built it — guessing wrong
+    opens it at the wrong dimension, and every later write fails.
+    """
+    if not probe.get("has_memories"):
+        return "bundled", "New/empty DB → engine default embedder (with_default)"
+
+    name = probe.get("embedder_name")
+    vector_dim = probe.get("vector_dim")
+    if name:
+        if name == BUNDLED_MODEL:
+            choice, dim = "bundled", BUNDLED_DIM
+        elif name == MULTILINGUAL_MODEL:
+            choice, dim = "multilingual", MULTILINGUAL_DIM
+        elif name in NAMED_EMBEDDER_DIMS:
+            choice, dim = f"named:{name}", NAMED_EMBEDDER_DIMS[name]
+        else:
+            raise RuntimeError(
+                f"The existing database records embedder {name!r}, which this server "
+                "does not know how to load. Set YANTRIKDB_EMBEDDER to the backend that "
+                f"built it (e.g. YANTRIKDB_EMBEDDER=named:{name} with "
+                "YANTRIKDB_EMBEDDING_DIM=<dim>), or point YANTRIKDB_DB_PATH at a new file."
+            )
+        if not vector_dim or vector_dim == dim:
+            return choice, f"Existing DB records embedder {name} → {choice}"
+        # The engine's own rule (detect_existing_dim): a stored vector outranks
+        # the recorded identity, which only says what was attached when the
+        # first vector was produced. A production store recorded potion-base-2M
+        # over 384-dim MiniLM vectors. So the record is not trusted here.
+        log.warning(
+            "Existing DB records embedder %s (%d dim) but its stored vectors are "
+            "%d-dim; ignoring the recorded identity and deciding by vector dim",
+            name, dim, vector_dim,
+        )
+        dim, source = vector_dim, f"records {name} but stored vector"
+    else:
+        # Same precedence as the engine: measured vectors before recorded dim.
+        dim = vector_dim or probe.get("embedder_dim")
+        source = "has no recorded embedder; " + ("stored vector" if vector_dim else "recorded")
+
+    if dim == ONNX_DIM:
+        return "onnx", f"Existing DB {source} dim 384 → ONNX MiniLM (384 dim) for back-compat"
+    if dim == BUNDLED_DIM:
+        return "bundled", f"Existing DB {source} dim 64 → engine bundled embedder"
+    if dim == 256:
+        raise RuntimeError(
+            "The existing database has 256-dim vectors and no usable recorded embedder. Two "
+            "embedders produce 256-dim vectors: potion-multilingual-128M and "
+            "potion-base-8M, so auto mode cannot tell which built it. Set "
+            "YANTRIKDB_EMBEDDER=multilingual (potion-multilingual-128M) or "
+            "YANTRIKDB_EMBEDDER=named:potion-base-8M to match the store."
+        )
+    if dim:
+        raise RuntimeError(
+            f"The existing database has {dim}-dim vectors and no usable recorded embedder, "
+            "which matches no backend auto mode can pick (bundled 64, onnx 384). "
+            "Set YANTRIKDB_EMBEDDER to the backend that built it (e.g. "
+            "named:<model>, with YANTRIKDB_EMBEDDING_DIM if needed)."
+        )
+    raise RuntimeError(
+        "The existing database has memories but no recorded embedder and no readable "
+        "vectors, so auto mode cannot tell which embedder built it. Set "
+        "YANTRIKDB_EMBEDDER=bundled|onnx|multilingual|named:<model> to match the store."
+    )
 
 
 def _open_registry_store(YantrikDB, db_path, model: str, dim: int, has_data: bool, selector: str):
@@ -278,28 +427,37 @@ def load_engine(db_path: str | os.PathLike, model_name: str = "all-MiniLM-L6-v2"
     Resolves backend in this order:
 
     1. `YANTRIKDB_EMBEDDER` env var: "auto" (default), "bundled", "onnx",
-       or "multilingual".
-    2. In auto mode: existing DB with memories → ONNX 384;
-       new/empty DB → engine bundled 64-dim.
-       Multilingual is opt-in only — never auto-selected because its
-       256-dim vectors are incompatible with existing bundled (64-dim) or
-       ONNX (384-dim) databases.
+       "multilingual", or "named:<model>".
+    2. In auto mode: `resolve_auto_backend` reads the store — new/empty DB →
+       engine bundled 64-dim; otherwise the recorded embedder, else the
+       stored vector dim, else a refusal. See the module docstring.
 
     Returns the ready-to-use `YantrikDB` instance.
     """
     from yantrikdb import YantrikDB
 
-    choice = os.environ.get("YANTRIKDB_EMBEDDER", "auto").strip().lower()
+    raw = os.environ.get("YANTRIKDB_EMBEDDER", "auto").strip()
+    choice = raw.lower()
 
-    has_data = db_has_memories(db_path)
+    probe = probe_store(db_path)
+    has_data = probe["has_memories"]
+
+    if not choice.startswith("named:") and choice not in (
+        "auto", "bundled", "onnx", "multilingual"
+    ):
+        log.warning("Unknown YANTRIKDB_EMBEDDER=%r, treating as 'auto'", choice)
+        choice = "auto"
+
+    # Resolve auto → bundled / onnx / multilingual / named:<model>
+    if choice == "auto":
+        choice, reason = resolve_auto_backend(probe)
+        raw = choice
+        log.info(reason)
 
     # Named registry embedder: "named:<model>" (e.g. potion-base-32M).
-    # Checked before the keyword whitelist so registry names that could
-    # never collide with a keyword still route here. Model names are
-    # case-sensitive (potion-base-32M), so extract from the raw env value,
-    # not the lowercased `choice`.
+    # Model names are case-sensitive (potion-base-32M), so extract from the
+    # raw value, not the lowercased `choice`.
     if choice.startswith("named:"):
-        raw = os.environ.get("YANTRIKDB_EMBEDDER", "")
         model = raw[len("named:") :].strip()
         # Canonicalise case against the dim table (e.g. potion-base-8m →
         # potion-base-8M) so set_embedder_named gets the registry's spelling.
@@ -333,19 +491,6 @@ def load_engine(db_path: str | os.PathLike, model_name: str = "all-MiniLM-L6-v2"
             model, dim, time.time() - t0,
         )
         return db
-
-    if choice not in ("auto", "bundled", "onnx", "multilingual"):
-        log.warning("Unknown YANTRIKDB_EMBEDDER=%r, treating as 'auto'", choice)
-        choice = "auto"
-
-    # Resolve auto → bundled / onnx
-    if choice == "auto":
-        if has_data:
-            choice = "onnx"
-            log.info("Existing DB with memories detected → ONNX MiniLM (384 dim) for back-compat")
-        else:
-            choice = "bundled"
-            log.info("New/empty DB → engine bundled embedder (64 dim, fast cold start)")
 
     # Bundled: engine handles everything
     if choice == "bundled":
