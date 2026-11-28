@@ -28,8 +28,10 @@ than guessing (see `probe_store` / `resolve_auto_backend`):
   - Otherwise the stored hot-row vector dim decides: 384 → ONNX (back-compat
     with pre-v0.6 installs; the ONNX path never records an identity),
     64 → bundled. 256 is ambiguous (potion-base-8M and
-    potion-multilingual-128M) and any other or unreadable dim is unknown;
-    both are refused with a message saying which YANTRIKDB_EMBEDDER to set.
+    potion-multilingual-128M) and any other dim is unknown; both are refused
+    with a message saying which YANTRIKDB_EMBEDDER to set. A store with
+    memories but no recorded embedder and no readable vectors keeps the
+    previous default (ONNX) with a warning, so it still opens as before.
   - Auto never *creates* a multilingual or named store; those are opt-in.
 
 Override with `YANTRIKDB_EMBEDDER=auto|bundled|onnx|multilingual`.
@@ -374,11 +376,15 @@ def resolve_auto_backend(probe: dict) -> tuple[str, str]:
             "Set YANTRIKDB_EMBEDDER to the backend that built it (e.g. "
             "named:<model>, with YANTRIKDB_EMBEDDING_DIM if needed)."
         )
-    raise RuntimeError(
-        "The existing database has memories but no recorded embedder and no readable "
-        "vectors, so auto mode cannot tell which embedder built it. Set "
-        "YANTRIKDB_EMBEDDER=bundled|onnx|multilingual|named:<model> to match the store."
+    # Nothing to measure and nothing recorded (e.g. a replication follower whose
+    # rows arrived without vectors). Refusing here would stop a store that opened
+    # before this change, so keep the previous default and say so loudly.
+    log.warning(
+        "Existing DB has memories but no recorded embedder and no readable vectors; "
+        "falling back to ONNX MiniLM (384 dim) as before. If this store was built "
+        "with another embedder, set YANTRIKDB_EMBEDDER=bundled|multilingual|named:<model>."
     )
+    return "onnx", "Existing DB has no recorded embedder and no readable vectors → ONNX MiniLM (384 dim), the previous default"
 
 
 def _open_registry_store(YantrikDB, db_path, model: str, dim: int, has_data: bool, selector: str):

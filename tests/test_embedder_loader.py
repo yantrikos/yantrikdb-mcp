@@ -343,10 +343,14 @@ def test_auto_refuses_unrecorded_unusual_dim(tmp_path: Path):
     assert "YANTRIKDB_EMBEDDER" in str(exc.value)
 
 
-def test_auto_refuses_memories_without_vectors(tmp_path: Path):
+def test_auto_memories_without_vectors_keep_the_previous_onnx_default(tmp_path: Path, caplog):
+    # Nothing recorded and nothing measurable: refusing would stop a store that
+    # opened before this change, so auto keeps the old ONNX default and warns.
     path = _fixture_store(tmp_path / "novec.db", rows=[("hot", 0)])
-    with pytest.raises(RuntimeError, match="YANTRIKDB_EMBEDDER"):
-        _auto(path)
+    with caplog.at_level("WARNING", logger="yantrikdb.mcp"):
+        choice = _auto(path)
+    assert choice == "onnx"
+    assert "YANTRIKDB_EMBEDDER" in caplog.text
 
 
 def test_auto_empty_store_picks_bundled(tmp_path: Path):
