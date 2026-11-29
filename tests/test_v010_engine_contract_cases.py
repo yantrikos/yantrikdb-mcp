@@ -115,17 +115,21 @@ def test_supersede_hides_loser_but_dispute_keeps_both(db):
     assert d_a in disp and d_b in disp, "dispute must keep BOTH visible"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="yantrikdb#110 — two mechanisms own one concept: disputed_with "
-           "populates from OPEN rows in the CONFLICTS table only; a "
-           "'contradicts' record-link is stored (bidirectional in "
-           "linked_records) but creates no conflicts row, so recall never "
-           "surfaces it. The python surface has no public conflict-CREATE, "
-           "so the populating kind of dispute can't be constructed manually. "
-           "strict=True — alerts when #110 lands.",
-)
+def _has_contradicts_in_disputed_with(d) -> bool:
+    # yantrikdb#110 (fixed by yantrikdb#347 in 0.25.0) changed behaviour only:
+    # recall now reads `contradicts` record-links into `disputed_with`. It
+    # added no surface of its own, so the probe is the surface that shipped
+    # with it: `recall_with_response(include_superseded=)` (yantrikdb#354,
+    # merged after #347, so every engine that has it also has the fix).
+    return _engine_param(d.recall_with_response, "include_superseded")
+
+
 def test_dispute_populates_disputed_with(db):
+    """yantrikdb#110: a `contradicts` link surfaces in recall's
+    `disputed_with`, on both sides. Before 0.25.0 disputed_with read only
+    open rows of the conflicts table, which a link never creates."""
+    if not _has_contradicts_in_disputed_with(db):
+        pytest.skip("engine predates yantrikdb#110 (contradicts links reach disputed_with from 0.25.0)")
     d_a = db.record("The cache TTL is 60 seconds", namespace="t05_dw")
     d_b = db.record("The cache TTL is 300 seconds", namespace="t05_dw")
     db.link(d_b, d_a, "contradicts")
