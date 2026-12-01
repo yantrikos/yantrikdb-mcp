@@ -269,12 +269,44 @@ def test_models_load_from_the_cache_before_the_network(monkeypatch):
     assert calls == [True, False]
 
 
-def test_onnx_threads_are_sized_to_this_process():
-    """ONNX Runtime must not size and pin threads for the host's cores: in an
-    LXC container the pinning fails and the threads oversubscribe."""
+def test_onnx_threads_follow_this_process_on_linux_and_the_default_elsewhere():
+    """On Linux the count is explicit (container pinning fails otherwise);
+    where the process owns the machine, ONNX Runtime's physical-core default
+    stays (an explicit logical count oversubscribes SMT hosts)."""
     ort = pytest.importorskip("onnxruntime")
     opts = rr.session_options(ort)
-    assert opts.intra_op_num_threads == rr.usable_cpus() >= 1
     assert opts.inter_op_num_threads == 1
     if hasattr(os, "sched_getaffinity"):
-        assert rr.usable_cpus() == len(os.sched_getaffinity(0))
+        allowed = os.sched_getaffinity(0)
+        assert 1 <= opts.intra_op_num_threads <= len(allowed)
+        assert opts.intra_op_num_threads == rr.intra_op_threads()
+    else:
+        assert rr.intra_op_threads() is None
+        assert opts.intra_op_num_threads == ort.SessionOptions().intra_op_num_threads
+
+
+def _topology(tmp_path, siblings):
+    for cpu, group in siblings.items():
+        d = tmp_path / f"cpu{cpu}" / "topology"
+        d.mkdir(parents=True)
+        (d / "core_cpus_list").write_text(group + "\n")
+    return str(tmp_path)
+
+
+def test_physical_cores_counts_smt_siblings_once(tmp_path):
+    # 2 cores x 2 threads: cpu0/cpu2 share a core, cpu1/cpu3 share one.
+    sys_cpu = _topology(tmp_path, {0: "0,2", 1: "1,3", 2: "0,2", 3: "1,3"})
+    assert rr.physical_cores([0, 1, 2, 3], sys_cpu) == 2
+    assert rr.physical_cores([0, 2], sys_cpu) == 1
+
+
+def test_physical_cores_in_a_container_share(tmp_path):
+    # CT128's shape: allowed CPUs 1 and 2 of a 16-thread host, on two cores.
+    sys_cpu = _topology(tmp_path, {1: "1,9", 2: "2,10", 9: "1,9", 10: "2,10"})
+    assert rr.physical_cores([1, 2], sys_cpu) == 2
+
+
+def test_physical_cores_without_topology_falls_back_to_logical(tmp_path):
+    assert rr.physical_cores([0, 1, 2], str(tmp_path)) == 3
+    sys_cpu = _topology(tmp_path, {0: "0,1"})
+    assert rr.physical_cores([0, 1], sys_cpu) == 2  # cpu1 unreadable -> logical
