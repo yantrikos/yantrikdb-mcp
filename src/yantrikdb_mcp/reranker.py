@@ -9,22 +9,35 @@ Why: measured 2026-11-30 on a 10.7k-record production clone with 100
 hand-labeled probes, the gold record was usually in the engine's top 100 but
 not its top 5; ranking was the bottleneck and no tuning knob moved it.
 ms-marco-MiniLM-L6-v2 over the engine's top 50 lifted why/when probes from
-8/15 to 12/15 and the exact-wording census MRR@10 from 0.958 to 0.998, at
-about 1.4 s per recall on a desktop CPU.
+8/15 to 12/15 and the exact-wording census MRR@10 from 0.958 to 0.998.
+
+Speed: by default the int8 export of the model is used and each pair is
+capped at 256 tokens (short records are scored whole; a long one by its
+head). Measured 2026-12-01 on the same pools on a 2-core container: 1.4 s to
+score 50 records against 3.3 s for full precision at 512 tokens, with 19
+paired wins / 2 losses against plain recall over 80 probes (20 / 2 at full
+size). Scoring a long record by its best-matching window instead of its
+head was measured too and was worse.
 
 Off by default. Turn it on with:
 
     YANTRIKDB_RERANK=on                      # or 1 / true / yes
     YANTRIKDB_RERANK_MODEL=<hf repo id>      # default cross-encoder/ms-marco-MiniLM-L6-v2
+    YANTRIKDB_RERANK_ONNX=<file in repo>     # default: the int8 file for this CPU
+    YANTRIKDB_RERANK_MAX_TOKENS=<n>          # default 256 (query + record)
     YANTRIKDB_RERANK_POOL=<n>                # read by the engine; default 50
 
-The model must publish `onnx/model.onnx` and `tokenizer.json` on the
-Hugging Face Hub (downloaded once into the HF cache).
+The model must publish `tokenizer.json` and an ONNX export on the Hugging
+Face Hub (downloaded once into the HF cache). When the int8 file for this CPU
+is not published, `onnx/model.onnx` (full precision) is used.
 """
 from __future__ import annotations
 
 import logging
 import os
+import platform
+
+from .onnx_runtime import session_options
 
 log = logging.getLogger("yantrikdb.mcp.reranker")
 
@@ -33,6 +46,26 @@ _TRUTHY = {"1", "on", "true", "yes"}
 # The query is clipped before tokenizing so truncation only ever cuts the
 # document (strategy "only_second"); a query this long is not a query.
 _MAX_QUERY_CHARS = 1000
+DEFAULT_MAX_TOKENS = 256
+FULL_PRECISION = "onnx/model.onnx"
+# Per-CPU int8 exports, as sentence-transformers publishes them.
+_INT8 = {
+    "x86_64": "onnx/model_quint8_avx2.onnx",
+    "amd64": "onnx/model_quint8_avx2.onnx",
+    "arm64": "onnx/model_qint8_arm64.onnx",
+    "aarch64": "onnx/model_qint8_arm64.onnx",
+}
+
+
+def default_onnx_file(machine: str | None = None) -> str:
+    """The int8 export for this CPU architecture, or full precision when
+    there is none for it."""
+    machine = (machine if machine is not None else platform.machine()).lower()
+    return _INT8.get(machine, FULL_PRECISION)
+
+
+def _variant(onnx_file: str) -> str:
+    return "fp32" if onnx_file == FULL_PRECISION else "int8" if "int8" in onnx_file else onnx_file
 
 
 def _fetch(repo: str, filename: str) -> str:
@@ -44,53 +77,6 @@ def _fetch(repo: str, filename: str) -> str:
         return hf_hub_download(repo, filename, local_files_only=True)
     except Exception:  # noqa: BLE001 - any cache miss falls through to the network
         return hf_hub_download(repo, filename)
-
-
-_SYS_CPU = "/sys/devices/system/cpu"
-
-
-def physical_cores(allowed, sys_cpu: str = _SYS_CPU) -> int:
-    """Physical cores among the logical CPUs `allowed`: SMT siblings share a
-    core, and a second thread on a sibling slows the matmuls down (measured
-    on a 16-core / 32-thread desktop: 1.6 s per pool at 16 threads, 4.0 s at
-    32). Falls back to the logical count when sysfs topology is unreadable."""
-    cores = set()
-    for cpu in allowed:
-        for name in ("core_cpus_list", "thread_siblings_list"):
-            try:
-                with open(f"{sys_cpu}/cpu{cpu}/topology/{name}") as f:
-                    cores.add(f.read().strip())
-                break
-            except OSError:
-                continue
-        else:
-            return max(1, len(allowed))
-    return max(1, len(cores))
-
-
-def intra_op_threads() -> int | None:
-    """Thread count for ONNX Runtime, or None to keep its default.
-
-    The default (one thread per physical core, each pinned) is right where
-    the process may use the whole machine, which is every Windows and macOS
-    host. On Linux the process may be confined to some CPUs (an LXC
-    container, a cpuset, taskset): there the default sizes for the host and
-    its pinning fails (`pthread_setaffinity_np ... Invalid argument`, seen
-    on CT128). So on Linux the count is set explicitly, to the physical
-    cores among the CPUs this process may run on, which also turns the
-    pinning off."""
-    if not hasattr(os, "sched_getaffinity"):
-        return None
-    return physical_cores(sorted(os.sched_getaffinity(0)))
-
-
-def session_options(ort):
-    opts = ort.SessionOptions()
-    threads = intra_op_threads()
-    if threads is not None:
-        opts.intra_op_num_threads = threads
-    opts.inter_op_num_threads = 1
-    return opts
 
 
 def relevance_from_logits(logits):
@@ -111,14 +97,27 @@ def relevance_from_logits(logits):
 class OnnxCrossEncoder:
     """`score(query, docs) -> list[float]`: one raw logit per doc."""
 
-    def __init__(self, repo: str = DEFAULT_MODEL, max_length: int = 512, batch_size: int = 16):
+    def __init__(self, repo: str = DEFAULT_MODEL, onnx_file: str | None = None,
+                 max_length: int = DEFAULT_MAX_TOKENS, batch_size: int = 16):
         import numpy as np
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
         self._np = np
-        self.name = repo.split("/")[-1]
-        model = _fetch(repo, "onnx/model.onnx")
+        onnx_file = onnx_file or default_onnx_file()
+        try:
+            model = _fetch(repo, onnx_file)
+        except Exception as e:  # the repo may not publish this export, or it is unreachable
+            if onnx_file == FULL_PRECISION:
+                raise
+            log.warning("%s: could not load %s (%s); using %s, about 2x slower",
+                        repo, onnx_file, e, FULL_PRECISION)
+            onnx_file = FULL_PRECISION
+            model = _fetch(repo, onnx_file)
+        self.onnx_file = onnx_file
+        self.max_length = max_length
+        # Names the variant too: the score scale and order depend on it.
+        self.name = f"{repo.split('/')[-1]}@{_variant(onnx_file)}-{max_length}"
         tok = Tokenizer.from_file(_fetch(repo, "tokenizer.json"))
         tok.enable_truncation(max_length=max_length, strategy="only_second")
         tok.enable_padding()
@@ -171,8 +170,12 @@ def attach_reranker(db) -> str | None:
                     "(needs a newer yantrikdb, embedded backend); recall stays plain")
         return None
     repo = os.environ.get("YANTRIKDB_RERANK_MODEL", "").strip() or DEFAULT_MODEL
+    onnx_file = os.environ.get("YANTRIKDB_RERANK_ONNX", "").strip() or None
     try:
-        reranker = OnnxCrossEncoder(repo)
+        max_tokens = int(os.environ.get("YANTRIKDB_RERANK_MAX_TOKENS", "").strip() or DEFAULT_MAX_TOKENS)
+        if not 32 <= max_tokens <= 512:
+            raise ValueError(f"YANTRIKDB_RERANK_MAX_TOKENS={max_tokens} is outside 32..512")
+        reranker = OnnxCrossEncoder(repo, onnx_file=onnx_file, max_length=max_tokens)
         db.set_reranker(reranker)
     except ImportError as e:
         log.warning("YANTRIKDB_RERANK needs the [onnx] extra (%s); recall stays plain", e)

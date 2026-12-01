@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 from packaging.version import Version
 
+from yantrikdb_mcp import onnx_runtime as ort_threads
 from yantrikdb_mcp import reranker as rr
 from yantrikdb_mcp.tools import recall
 
@@ -146,14 +147,39 @@ def test_attach_uses_the_configured_model(monkeypatch, db):
     seen = {}
 
     class Stub(Fake):
-        def __init__(self, repo):
+        def __init__(self, repo, **kw):
             super().__init__()
-            seen["repo"] = repo
+            seen.update(kw, repo=repo)
 
     monkeypatch.setattr(rr, "OnnxCrossEncoder", Stub)
     assert rr.attach_reranker(db) == "fake"
-    assert seen["repo"] == "someone/some-reranker"
+    assert seen == {"repo": "someone/some-reranker", "onnx_file": None, "max_length": 256}
     assert rr.reranker_attached(db)
+
+
+def test_attach_reads_the_onnx_file_and_token_cap(monkeypatch, db):
+    monkeypatch.setenv("YANTRIKDB_RERANK", "1")
+    monkeypatch.setenv("YANTRIKDB_RERANK_ONNX", "onnx/model.onnx")
+    monkeypatch.setenv("YANTRIKDB_RERANK_MAX_TOKENS", "512")
+    seen = {}
+
+    class Stub(Fake):
+        def __init__(self, repo, **kw):
+            super().__init__()
+            seen.update(kw)
+
+    monkeypatch.setattr(rr, "OnnxCrossEncoder", Stub)
+    assert rr.attach_reranker(db) == "fake"
+    assert seen == {"onnx_file": "onnx/model.onnx", "max_length": 512}
+
+
+@pytest.mark.parametrize("bad", ["16", "1024", "lots"])
+def test_a_bad_token_cap_leaves_recall_plain(monkeypatch, db, bad):
+    monkeypatch.setenv("YANTRIKDB_RERANK", "1")
+    monkeypatch.setenv("YANTRIKDB_RERANK_MAX_TOKENS", bad)
+    monkeypatch.setattr(rr, "OnnxCrossEncoder", lambda *a, **k: Fake())
+    assert rr.attach_reranker(db) is None
+    assert not rr.reranker_attached(db)
 
 
 def test_row_path_reports_a_fallback(db):
@@ -253,6 +279,70 @@ def test_long_queries_are_clipped_before_tokenizing():
     assert len(tok.pairs[0][0]) == 1000
 
 
+def test_the_int8_export_matches_the_cpu():
+    assert rr.default_onnx_file("x86_64") == "onnx/model_quint8_avx2.onnx"
+    assert rr.default_onnx_file("AMD64") == "onnx/model_quint8_avx2.onnx"
+    assert rr.default_onnx_file("arm64") == "onnx/model_qint8_arm64.onnx"
+    assert rr.default_onnx_file("aarch64") == "onnx/model_qint8_arm64.onnx"
+    assert rr.default_onnx_file("riscv64") == rr.FULL_PRECISION
+
+
+class _RealTok:
+    def __init__(self):
+        self.truncation = None
+
+    def enable_truncation(self, max_length, strategy="longest_first"):
+        self.truncation = (max_length, strategy)
+
+    def enable_padding(self):
+        pass
+
+
+def _construct(monkeypatch, published, **kw):
+    """Build an OnnxCrossEncoder with the hub, tokenizer and runtime stubbed:
+    `published` is the set of files the repo has."""
+    ort = pytest.importorskip("onnxruntime")
+    tokenizers = pytest.importorskip("tokenizers")
+    fetched, sessions = [], []
+
+    def fetch(repo, filename):
+        fetched.append(filename)
+        if filename not in published:
+            raise OSError(f"{filename} not published")
+        return "/models/" + filename
+
+    tok = _RealTok()
+    monkeypatch.setattr(rr, "_fetch", fetch)
+    monkeypatch.setattr(tokenizers.Tokenizer, "from_file", staticmethod(lambda path: tok))
+    monkeypatch.setattr(ort, "InferenceSession",
+                        lambda path, **k: sessions.append(path) or _Session())
+    enc = rr.OnnxCrossEncoder("org/ce-model", **kw)
+    return enc, fetched, sessions, tok
+
+
+def test_default_is_the_int8_export_at_256_tokens(monkeypatch):
+    int8 = rr.default_onnx_file()
+    enc, _, sessions, tok = _construct(monkeypatch, {int8, "tokenizer.json"})
+    assert sessions == ["/models/" + int8]
+    assert tok.truncation == (256, "only_second")
+    expected = "fp32" if int8 == rr.FULL_PRECISION else "int8"
+    assert enc.name == f"ce-model@{expected}-256"
+
+
+def test_a_repo_without_the_int8_export_falls_back_to_full_precision(monkeypatch):
+    enc, fetched, sessions, _ = _construct(
+        monkeypatch, {rr.FULL_PRECISION, "tokenizer.json"},
+        onnx_file="onnx/model_quint8_avx2.onnx", max_length=512)
+    assert fetched[:2] == ["onnx/model_quint8_avx2.onnx", rr.FULL_PRECISION]
+    assert sessions == ["/models/" + rr.FULL_PRECISION]
+    assert enc.name == "ce-model@fp32-512"
+
+
+def test_a_repo_without_any_onnx_export_raises(monkeypatch):
+    with pytest.raises(OSError):
+        _construct(monkeypatch, {"tokenizer.json"}, onnx_file=rr.FULL_PRECISION)
+
+
 def test_models_load_from_the_cache_before_the_network(monkeypatch):
     calls = []
 
@@ -274,14 +364,14 @@ def test_onnx_threads_follow_this_process_on_linux_and_the_default_elsewhere():
     where the process owns the machine, ONNX Runtime's physical-core default
     stays (an explicit logical count oversubscribes SMT hosts)."""
     ort = pytest.importorskip("onnxruntime")
-    opts = rr.session_options(ort)
+    opts = ort_threads.session_options(ort)
     assert opts.inter_op_num_threads == 1
     if hasattr(os, "sched_getaffinity"):
         allowed = os.sched_getaffinity(0)
         assert 1 <= opts.intra_op_num_threads <= len(allowed)
-        assert opts.intra_op_num_threads == rr.intra_op_threads()
+        assert opts.intra_op_num_threads == ort_threads.intra_op_threads()
     else:
-        assert rr.intra_op_threads() is None
+        assert ort_threads.intra_op_threads() is None
         assert opts.intra_op_num_threads == ort.SessionOptions().intra_op_num_threads
 
 
@@ -296,17 +386,38 @@ def _topology(tmp_path, siblings):
 def test_physical_cores_counts_smt_siblings_once(tmp_path):
     # 2 cores x 2 threads: cpu0/cpu2 share a core, cpu1/cpu3 share one.
     sys_cpu = _topology(tmp_path, {0: "0,2", 1: "1,3", 2: "0,2", 3: "1,3"})
-    assert rr.physical_cores([0, 1, 2, 3], sys_cpu) == 2
-    assert rr.physical_cores([0, 2], sys_cpu) == 1
+    assert ort_threads.physical_cores([0, 1, 2, 3], sys_cpu) == 2
+    assert ort_threads.physical_cores([0, 2], sys_cpu) == 1
 
 
 def test_physical_cores_in_a_container_share(tmp_path):
     # CT128's shape: allowed CPUs 1 and 2 of a 16-thread host, on two cores.
     sys_cpu = _topology(tmp_path, {1: "1,9", 2: "2,10", 9: "1,9", 10: "2,10"})
-    assert rr.physical_cores([1, 2], sys_cpu) == 2
+    assert ort_threads.physical_cores([1, 2], sys_cpu) == 2
 
 
 def test_physical_cores_without_topology_falls_back_to_logical(tmp_path):
-    assert rr.physical_cores([0, 1, 2], str(tmp_path)) == 3
+    assert ort_threads.physical_cores([0, 1, 2], str(tmp_path)) == 3
     sys_cpu = _topology(tmp_path, {0: "0,1"})
-    assert rr.physical_cores([0, 1], sys_cpu) == 2  # cpu1 unreadable -> logical
+    assert ort_threads.physical_cores([0, 1], sys_cpu) == 2  # cpu1 unreadable -> logical
+
+
+def test_the_embedder_session_gets_the_same_thread_settings(monkeypatch):
+    """The ONNX embedder had the reranker's defect too (pinning failure on
+    CT128): both sessions go through one settings function."""
+    ort = pytest.importorskip("onnxruntime")
+    tokenizers = pytest.importorskip("tokenizers")
+    import huggingface_hub
+
+    from yantrikdb_mcp import embedder as emb
+
+    seen = {}
+    sentinel = object()
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo, f, **k: "/models/" + f)
+    monkeypatch.setattr(tokenizers.Tokenizer, "from_file", staticmethod(lambda path: _RealTok()))
+    monkeypatch.setattr(ort_threads, "session_options", lambda o: sentinel)
+    monkeypatch.setattr(ort, "InferenceSession",
+                        lambda path, **k: seen.update(k, path=path) or _Session())
+    emb.OnnxEmbedder()
+    assert seen["sess_options"] is sentinel
+    assert seen["path"] == "/models/onnx/model.onnx"
