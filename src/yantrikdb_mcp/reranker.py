@@ -46,6 +46,25 @@ def _fetch(repo: str, filename: str) -> str:
         return hf_hub_download(repo, filename)
 
 
+def usable_cpus() -> int:
+    """CPUs this process may run on (the container's share, not the host's)."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:  # Windows, macOS
+        return max(1, os.cpu_count() or 1)
+
+
+def session_options(ort):
+    """Thread counts set explicitly. Left to itself, ONNX Runtime pins one
+    thread per host core; inside an LXC container that pinning fails
+    (`pthread_setaffinity_np ... Invalid argument`, seen on CT128) and the
+    threads it sizes for the host oversubscribe the container's CPUs."""
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = usable_cpus()
+    opts.inter_op_num_threads = 1
+    return opts
+
+
 def relevance_from_logits(logits):
     """One relevance logit per row. Single-output models (ms-marco
     cross-encoders) give it directly; two-class models give
@@ -75,7 +94,8 @@ class OnnxCrossEncoder:
         tok = Tokenizer.from_file(_fetch(repo, "tokenizer.json"))
         tok.enable_truncation(max_length=max_length, strategy="only_second")
         tok.enable_padding()
-        sess = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
+        sess = ort.InferenceSession(model, sess_options=session_options(ort),
+                                    providers=["CPUExecutionProvider"])
         self._bind(tok, sess, batch_size)
 
     def _bind(self, tokenizer, session, batch_size: int) -> None:

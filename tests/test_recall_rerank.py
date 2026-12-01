@@ -267,3 +267,14 @@ def test_models_load_from_the_cache_before_the_network(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
     assert rr._fetch("org/model", "tokenizer.json") == "/tmp/tokenizer.json"
     assert calls == [True, False]
+
+
+def test_onnx_threads_are_sized_to_this_process():
+    """ONNX Runtime must not size and pin threads for the host's cores: in an
+    LXC container the pinning fails and the threads oversubscribe."""
+    ort = pytest.importorskip("onnxruntime")
+    opts = rr.session_options(ort)
+    assert opts.intra_op_num_threads == rr.usable_cpus() >= 1
+    assert opts.inter_op_num_threads == 1
+    if hasattr(os, "sched_getaffinity"):
+        assert rr.usable_cpus() == len(os.sched_getaffinity(0))
