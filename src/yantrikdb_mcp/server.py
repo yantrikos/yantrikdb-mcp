@@ -36,6 +36,7 @@ except ImportError:
     pass
 
 from .embedder import load_engine  # noqa: E402
+from .reranker import attach_reranker  # noqa: E402
 
 # ── Server Instructions ──
 # These are injected into the agent's system prompt by MCP clients.
@@ -176,6 +177,8 @@ class _LazyDB:
         log.info("Opening YantrikDB at: %s", db_path)
         t0 = time.time()
         self._db = load_engine(db_path, model_name=model_name)
+        # Opt-in (YANTRIKDB_RERANK=on): never fails start; see reranker.py.
+        attach_reranker(self._db)
         log.info("YantrikDB ready (total init: %.1fs)", time.time() - t0)
 
     @property
