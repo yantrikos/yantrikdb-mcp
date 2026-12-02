@@ -935,6 +935,11 @@ def recall(
 
 _FALLBACK_STAMP = "rerank fallback, plain recall order: "
 _RERANKED_STAMP = re.compile(r"^reranked by (.+) \(engine rank ")
+# The engine's timeline rule (a "now"/"latest" query gets its head newest
+# first) stamps each row it moved.
+_TIMELINE_STAMP = re.compile(
+    r'^timeline: the query asks for the current state \("(.+?)"\), so the top (\d+) '
+)
 
 
 def _rerank_block(response: dict, attached: bool, requested: bool) -> dict | None:
@@ -942,7 +947,8 @@ def _rerank_block(response: dict, attached: bool, requested: bool) -> dict | Non
     carries the engine's report; the row path (`order=` / `include_superseded`)
     returns rows only, so the block is read off their `why_retrieved` stamps.
     When a reranker is attached but this call skipped it (min_score_ratio),
-    say so rather than look identical to a server without one."""
+    say so rather than look identical to a server without one. `timeline`
+    appears only when the engine's timeline rule fired."""
     if not attached:
         return None
     if not requested:
@@ -953,13 +959,22 @@ def _rerank_block(response: dict, attached: bool, requested: bool) -> dict | Non
                  "pool": report["pool"], "ms": round(report["ms"], 1)}
         if report.get("fallback"):
             block["fallback"] = report["fallback"]
+        if report.get("timeline"):
+            block["timeline"] = report["timeline"]
         return block
     block = {"applied": False}
     for row in response.get("results") or []:
         for why in row.get("why_retrieved") or []:
             m = _RERANKED_STAMP.match(why)
+            t = _TIMELINE_STAMP.match(why)
             if m:
                 block.update(applied=True, model=m.group(1))
+            elif t:
+                # Rows the rule left in place carry no stamp, so this path
+                # knows the rule fired only when it moved something.
+                timeline = block.setdefault(
+                    "timeline", {"trigger": t.group(1), "window": int(t.group(2)), "moved": 0})
+                timeline["moved"] += 1
             elif why.startswith(_FALLBACK_STAMP):
                 block["fallback"] = why[len(_FALLBACK_STAMP):]
     return block
