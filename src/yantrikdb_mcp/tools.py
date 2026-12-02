@@ -702,11 +702,6 @@ def recall(
     list — keyword stuffing degrades quality. One focused question per call;
     separate calls for separate topics.
 
-    RERANK: when the server runs with YANTRIKDB_RERANK=on, a cross-encoder
-    reorders the engine's top candidates and each hit carries
-    `rerank_score`. Passing min_score_ratio turns it off for that call (the
-    cutoff is on the engine score, which the reranked order no longer follows).
-
     TRUST SIGNALS: each hit's `why_retrieved` may carry staleness warnings
     ("aged", "rarely confirmed", "superseded by a newer record"). Treat
     flagged hits as weak evidence — prefer fresher results or chain_head,
