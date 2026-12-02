@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from ._compat import Context, ToolAnnotations, ToolError
-
+from .reranker import reranker_attached
 from .server import mcp
 
 log = logging.getLogger("yantrikdb.mcp.tools")
@@ -805,6 +805,13 @@ def recall(
         if refine_from:
             raise ToolError("order is not supported when refining; refine first, then recall with order")
 
+    # Opt-in rerank (YANTRIKDB_RERANK=on attaches one at start). Not with
+    # min_score_ratio: that cutoff is relative to the engine score, and the
+    # reranked order no longer follows it, so the cut would drop arbitrary
+    # hits. The engine refuses the combination too.
+    has_reranker = reranker_attached(db)
+    rerank_kw = {"rerank": True} if (has_reranker and min_score_ratio is None) else {}
+
     # Search mode (default)
     if include_superseded or (order is not None and order != "relevance"):
         # recall_with_response has no include_superseded flag (gap reported
@@ -818,6 +825,7 @@ def recall(
             include_superseded=include_superseded,
             order=order,
             time_window=time_window,
+            **rerank_kw,
         )
         response = {
             "results": rows or [],
@@ -830,6 +838,7 @@ def recall(
             include_consolidated=include_consolidated, expand_entities=expand_entities,
             namespace=namespace, domain=domain, source=source,
             time_window=time_window,
+            **rerank_kw,
         )
     # Relative score cutoff, applied CLIENT-SIDE on purpose.
     #
@@ -894,6 +903,8 @@ def recall(
         scores = r.get("scores") or {}
         if "similarity" in scores:
             item["similarity"] = round(scores["similarity"], 4)
+        if r.get("rerank_score") is not None:
+            item["rerank_score"] = round(r["rerank_score"], 4)
         # A3: prune only the allowlisted safe null (emotional_state).
         items.append(_prune_nulls(item, _RECALL_PRUNABLE_NULLS))
     hints = [
@@ -916,7 +927,42 @@ def recall(
     # broader re-query it doesn't need — or a wrong conclusion about coverage.
     if filtered_by_ratio:
         out["filtered_by_min_score_ratio"] = filtered_by_ratio
+    rerank_block = _rerank_block(response, has_reranker, bool(rerank_kw))
+    if rerank_block:
+        out["rerank"] = rerank_block
     return json.dumps(_attach_conflict_delta(db, out))
+
+
+_FALLBACK_STAMP = "rerank fallback, plain recall order: "
+_RERANKED_STAMP = re.compile(r"^reranked by (.+) \(engine rank ")
+
+
+def _rerank_block(response: dict, attached: bool, requested: bool) -> dict | None:
+    """What the rerank stage did, for the caller to see. `recall_with_response`
+    carries the engine's report; the row path (`order=` / `include_superseded`)
+    returns rows only, so the block is read off their `why_retrieved` stamps.
+    When a reranker is attached but this call skipped it (min_score_ratio),
+    say so rather than look identical to a server without one."""
+    if not attached:
+        return None
+    if not requested:
+        return {"applied": False, "skipped": "min_score_ratio"}
+    report = response.get("rerank")
+    if report:
+        block = {"model": report["model"], "applied": report["applied"],
+                 "pool": report["pool"], "ms": round(report["ms"], 1)}
+        if report.get("fallback"):
+            block["fallback"] = report["fallback"]
+        return block
+    block = {"applied": False}
+    for row in response.get("results") or []:
+        for why in row.get("why_retrieved") or []:
+            m = _RERANKED_STAMP.match(why)
+            if m:
+                block.update(applied=True, model=m.group(1))
+            elif why.startswith(_FALLBACK_STAMP):
+                block["fallback"] = why[len(_FALLBACK_STAMP):]
+    return block
 
 
 # ── 3. forget ──

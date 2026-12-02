@@ -86,7 +86,9 @@ class OnnxEmbedder:
             model_path = hf_hub_download(model_name, "onnx/model.onnx")
             tokenizer_path = hf_hub_download(model_name, "tokenizer.json")
 
-        self._session = ort.InferenceSession(model_path)
+        from .onnx_runtime import session_options
+
+        self._session = ort.InferenceSession(model_path, sess_options=session_options(ort))
         self._tokenizer = Tokenizer.from_file(tokenizer_path)
         self._tokenizer.enable_padding()
         self._tokenizer.enable_truncation(max_length=256)
