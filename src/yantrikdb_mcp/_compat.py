@@ -71,13 +71,77 @@ __all__ = [
     "ToolAnnotations",
     "MCP_MAJOR",
     "build_network_app",
+    "is_loopback_host",
     "sdk_line",
+    "transport_security_for",
 ]
 
 
 def sdk_line() -> str:
     """Human-readable SDK line, for --help / diagnostics."""
     return f"mcp {MCP_MAJOR}.x"
+
+
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+
+
+def is_loopback_host(host: str) -> bool:
+    """True for 127.0.0.0/8, ::1 and `localhost` (the bind address forms)."""
+    import ipaddress
+
+    h = (host or "").strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def transport_security_for(host: str):
+    """Host/Origin checks for a server bound to `host`.
+
+    Non-loopback binds stay deliberately permissive, as before: such a server
+    is reached over a LAN/tunnel under names we cannot predict and is fronted
+    by bearer-token auth (auth.BearerTokenMiddleware), not by allowlists.
+
+    A LOOPBACK bind is the shared local server (`yantrikdb-mcp service
+    install`). Only processes on this machine can reach it, but a web page in
+    the user's browser can try: via DNS rebinding (attacker hostname resolving
+    to 127.0.0.1, so the Host header names the attacker) or a plain
+    cross-origin request (Host is 127.0.0.1, Origin is the page). The bearer
+    key already blocks both; the allowlist is defence in depth so a leaked or
+    absent key is not the only control. Allowed: the loopback names on any
+    port, plus anything in YANTRIKDB_ALLOWED_HOSTS (comma-separated
+    `host:port` / `host:*` entries; each also admits the matching http(s)
+    Origin). Requests without an Origin header (every MCP client that is not
+    a browser) are unaffected.
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    if not is_loopback_host(host):
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=False,
+            allowed_hosts=["*"],
+            allowed_origins=["*"],
+        )
+    extra = [
+        h.strip()
+        for h in os.environ.get("YANTRIKDB_ALLOWED_HOSTS", "").split(",")
+        if h.strip()
+    ]
+    hosts: list[str] = []
+    for name in (*LOOPBACK_HOSTS, *extra):
+        has_port = ("]:" in name) if name.startswith("[") else (":" in name)
+        for entry in (name, name if has_port else f"{name}:*"):
+            if entry not in hosts:
+                hosts.append(entry)
+    origins = [f"{scheme}://{h}" for h in hosts for scheme in ("http", "https")]
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=origins,
+    )
 
 
 def build_network_app(server, transport: str, host: str, port: int):
@@ -109,16 +173,7 @@ def build_network_app(server, transport: str, host: str, port: int):
     `_run_network`). On 1.x the settings assignment additionally feeds the
     SDK's own URL construction, so it is still set there for fidelity.
     """
-    from mcp.server.transport_security import TransportSecuritySettings
-
-    # This server is deliberately permissive: it is normally reached over a
-    # LAN/tunnel and fronted by bearer-token auth (see auth.BearerTokenMiddleware),
-    # not by host/origin allowlisting.
-    security = TransportSecuritySettings(
-        enable_dns_rebinding_protection=False,
-        allowed_hosts=["*"],
-        allowed_origins=["*"],
-    )
+    security = transport_security_for(host)
 
     # STATELESS streamable-http: the only configuration that actually SURVIVES
     # a server restart.
