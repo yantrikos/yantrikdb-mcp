@@ -60,35 +60,71 @@ marketplace — this is the direct-import path, no review needed.
 
 ## Configure
 
-The MCP server has three deployment modes. Pick the one that fits your setup.
+Three ways to run it. **A** is the right choice for almost everyone on one
+machine; it is what [`llms-install.md`](llms-install.md) has install agents
+recommend.
 
-### Mode 1 — Local (default, recommended for single user)
+### A — Shared local server (recommended)
 
-The MCP server runs the engine in-process with a local SQLite database. Fast, private, zero dependencies.
+One server per user, started at login and bound to `127.0.0.1`. Every
+workspace and every agent connects to it over HTTP, so a memory saved in one
+session is visible in all the others immediately.
 
-```json
-{
-  "mcpServers": {
-    "yantrikdb": {
-      "command": "uvx",
-      "args": ["yantrikdb-mcp"]
-    }
-  }
-}
+```bash
+pip install yantrikdb-mcp
+yantrikdb-mcp service install                  # key file + per-user service + health check
+yantrikdb-mcp connect claude codex --dry-run   # preview: diff of each client's user config
+yantrikdb-mcp connect claude codex             # register at user scope (all projects)
+yantrikdb-mcp service status                   # server answering? service registered?
 ```
 
-`uvx` fetches and runs the server on demand, so this works with no install step
-(it needs [uv](https://docs.astral.sh/uv/) on PATH). If you installed the
-package yourself with pip or pipx, `"command": "yantrikdb-mcp"` with no `args`
-is equivalent.
+Why not one stdio server per client? Each stdio session starts its own
+process on the same database. A process loads its indexes when it opens the
+store and never sees writes another process makes afterwards, so sessions
+silently diverge until restarted, and each one loads its own embedder.
 
-That's it. The agent auto-recalls context, auto-remembers decisions, and auto-detects contradictions — no prompting needed.
+#### `service` reference
 
-### Mode 2 — HTTP Cluster (recommended for shared/multi-machine setups)
+| Command | What it does |
+|---|---|
+| `service install [--port 8420] [--dry-run]` | Creates `~/.yantrikdb/api-key` if missing (owner-only, never printed) and runs `<python> -m yantrikdb_mcp --transport streamable-http --host 127.0.0.1 --port 8420` with `YANTRIKDB_API_KEY_FILE` and `YANTRIKDB_STATELESS_HTTP=1` under a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows; falls back to the Startup folder if `schtasks` refuses). Copies `YANTRIKDB_DB_PATH`, `YANTRIKDB_EMBEDDER`, `YANTRIKDB_EMBEDDING_MODEL`, `YANTRIKDB_EMBEDDING_DIM` and `YANTRIKDB_TOOL_PROFILE` from your shell into the service. Refuses a port held by anything other than this server; re-running updates in place. `--dry-run` prints the files and commands. |
+| `service status [--port]` | Authenticated MCP `initialize` against the server, plus whether the OS service is registered. Exit code 1 when the server is not answering. |
+| `service uninstall [--purge-key]` | Stops and removes the service and launcher. Keeps the database, and the key file unless `--purge-key`. |
 
-Forward all tool calls to a [YantrikDB HTTP cluster](https://github.com/yantrikos/yantrikdb-server) instead of using an embedded engine. The MCP server is a thin stateless client — all memories live on the cluster, accessible from any machine.
+#### `connect` reference
 
-Benefits: shared memory across machines, high availability, no local embedder download, no local database.
+`yantrikdb-mcp connect <client>... [--instructions] [--dry-run] [--remove] [--show-key] [--port 8420] [--agent NAME]`
+
+| Client | What is written (user scope) |
+|---|---|
+| `claude` | `claude mcp add --transport http --scope user yantrikdb http://127.0.0.1:8420/mcp --header "Authorization: Bearer …"` when the CLI is on PATH, else `mcpServers.yantrikdb` in `~/.claude.json`. `--instructions`: `~/.claude/CLAUDE.md` |
+| `codex` | `[mcp_servers.yantrikdb]` with `url` and `http_headers` in `~/.codex/config.toml` (or `$CODEX_HOME`); the rest of the file is kept byte for byte. `--instructions`: `AGENTS.override.md` if non-empty, else `AGENTS.md` |
+| `code-puppy` | `mcp_servers.yantrikdb` in `~/.code_puppy/mcp_servers.json` (or `$XDG_CONFIG_HOME/code_puppy/`) **and** the binding `bindings.<agent>.yantrikdb.auto_start` in `mcp_agent_bindings.json`; code-puppy skips unbound servers. `--agent` defaults to `code-puppy`. `--instructions`: `AGENTS.md` there |
+| `cursor` | `mcpServers.yantrikdb` in `~/.cursor/mcp.json`. Cursor's global rules are app settings, so `--instructions` prints the block to paste into Settings → Rules → User Rules |
+| `print` | Prints every snippet above with the key as `<redacted>` (`--show-key` to include it) |
+
+Every changed file is backed up first (`<file>.bak-yantrikdb-<timestamp>`)
+and written atomically; a second run changes nothing. `connect` warns about
+any `yantrikdb` entry that would keep a separate server alive: stdio
+entries, project `.mcp.json` / `.cursor/mcp.json` / `.codex/config.toml`
+entries, Claude Code local-scope entries and the Claude Code plugin.
+`--remove` deletes our entries (and, with `--instructions`, the block). The
+instruction block is a marked section (`<!-- yantrikdb:begin v1 … -->` …
+`<!-- yantrikdb:end -->`) that tells the agent to use YantrikDB as its
+default memory; text outside the markers is never touched.
+
+A loopback-bound server checks `Host` and `Origin` headers against
+`127.0.0.1`, `localhost` and `[::1]` (any port) to block DNS-rebinding and
+cross-site requests from a browser. Add names with
+`YANTRIKDB_ALLOWED_HOSTS=mybox.local:*,other:9000`.
+
+### B — Team / remote
+
+**HTTP cluster (preferred for teams and multiple machines).** Forward all
+tool calls to a [YantrikDB HTTP cluster](https://github.com/yantrikos/yantrikdb-server)
+instead of using an embedded engine. The MCP server is a thin stateless
+client; all memories live on the cluster, and each user gets their own
+token.
 
 ```json
 {
@@ -110,24 +146,25 @@ Benefits: shared memory across machines, high availability, no local embedder do
 - 15s request timeout
 - Get the token from the cluster: `yantrikdb token create --db your_database`
 
-### Mode 3 — SSE Server (legacy, single remote instance)
-
-Run the MCP server itself as a long-running SSE server with its own embedded database. Clients connect via HTTP streaming.
+**Single remote yantrikdb-mcp.** Run the MCP server itself as a
+long-running network server with its own embedded database, behind TLS.
+Everyone shares one key and one memory; there is no per-user identity.
 
 ```bash
-# Generate a secure API key
-export YANTRIKDB_API_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+# Generate a key file once
+python -c "import secrets; print(secrets.token_urlsafe(32))" > ~/.yantrikdb/api-key
+chmod 600 ~/.yantrikdb/api-key
 
-# Start SSE server
-yantrikdb-mcp --transport sse --port 8420
+YANTRIKDB_API_KEY_FILE=~/.yantrikdb/api-key YANTRIKDB_STATELESS_HTTP=1 \
+  yantrikdb-mcp --transport streamable-http --host 0.0.0.0 --port 8420
 ```
 
 ```json
 {
   "mcpServers": {
     "yantrikdb": {
-      "type": "sse",
-      "url": "http://your-server:8420/sse",
+      "type": "http",
+      "url": "https://your-server/mcp",
       "headers": {
         "Authorization": "Bearer YOUR_API_KEY"
       }
@@ -136,7 +173,43 @@ yantrikdb-mcp --transport sse --port 8420
 }
 ```
 
-Supports `sse` and `streamable-http` transports. Note: SSE connections can drop on idle — Mode 2 (HTTP Cluster) is more reliable for shared deployments.
+`--transport sse` (URL `…/sse`) still works for older clients, but SSE
+connections drop on idle and do not survive a server restart; prefer
+streamable-http with `YANTRIKDB_STATELESS_HTTP=1`. When `--host` is omitted
+the server binds `0.0.0.0` and warns: the default becomes `127.0.0.1` in
+0.29. Binding a non-loopback address without a key logs a loud warning
+now and will refuse to start in 0.29 unless
+`YANTRIKDB_ALLOW_UNAUTHENTICATED=1`.
+
+### C — Single client, stdio
+
+The client starts the server itself. Fine for one client and one session at
+a time. Each session starts its own server on the same database: sessions do
+not see each other's new memories until restarted, and each loads its own
+embedder. Choose A if you use more than one workspace or agent.
+
+Register it at user scope (for example
+`claude mcp add --scope user yantrikdb -- uvx yantrikdb-mcp`), not in a
+project `.mcp.json`, or in the client's user-level settings:
+
+```json
+{
+  "mcpServers": {
+    "yantrikdb": {
+      "command": "uvx",
+      "args": ["yantrikdb-mcp"]
+    }
+  }
+}
+```
+
+`uvx` fetches and runs the server on demand, so this works with no install step
+(it needs [uv](https://docs.astral.sh/uv/) on PATH). If you installed the
+package yourself with pip or pipx, `"command": "yantrikdb-mcp"` with no `args`
+is equivalent.
+
+In every mode the agent auto-recalls context, auto-remembers decisions, and
+auto-detects contradictions; no prompting needed.
 
 ### Environment Variables
 
@@ -150,7 +223,10 @@ Supports `sse` and `streamable-http` transports. Note: SSE connections can drop 
 | `YANTRIKDB_EMBEDDING_MODEL` | Local | `all-MiniLM-L6-v2` | ONNX model name (only used when `YANTRIKDB_EMBEDDER=onnx`) |
 | `YANTRIKDB_SKILLS_WRITE_ENABLED` | All | `false` | Set `true` to allow agents to author skills via `skill(action="define")` (see [Skill substrate](#skill-substrate-v070) below) |
 | `YANTRIKDB_OUTCOMES_WRITE_ENABLED` | All | `true` | Outcome tracking via `skill(action="outcome")`. Defaults on so the feedback loop works out of the box; set `false` to lock the outcome substrate. Added in v0.8.1 per [#8](https://github.com/yantrikos/yantrikdb-mcp/issues/8) |
-| `YANTRIKDB_API_KEY` | SSE server | *(none)* | Bearer token when serving SSE/HTTP |
+| `YANTRIKDB_API_KEY` | Network server | *(none)* | Bearer token when serving SSE/HTTP |
+| `YANTRIKDB_API_KEY_FILE` | Network server | *(none)* | File holding the bearer token (what `service install` uses). If `YANTRIKDB_API_KEY` is also set, the two must match or the server refuses to start |
+| `YANTRIKDB_STATELESS_HTTP` | Network server | off | `1` = no server-side sessions (streamable-http only); clients survive server restarts. `service install` sets it |
+| `YANTRIKDB_ALLOWED_HOSTS` | Network server | *(none)* | Extra `Host` values (comma-separated, e.g. `mybox.local:*`) accepted by a loopback-bound server |
 
 ### Embedder backends
 

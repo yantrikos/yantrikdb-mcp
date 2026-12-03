@@ -50,3 +50,41 @@ class BearerTokenMiddleware:
             return
 
         await self.app(scope, receive, send)
+
+
+class ApiKeyConfigError(RuntimeError):
+    """YANTRIKDB_API_KEY / YANTRIKDB_API_KEY_FILE are unusable together."""
+
+
+def resolve_api_key(environ=None) -> str | None:
+    """The bearer key a network server should require, or None.
+
+    Sources:
+      YANTRIKDB_API_KEY       the key itself (original interface)
+      YANTRIKDB_API_KEY_FILE  a file holding the key (what `service install`
+                              uses, so the key never sits in a unit file,
+                              plist or scheduled-task definition)
+
+    When both are set they must agree. Silently preferring one would leave an
+    operator who rotated the other believing the old key was revoked.
+    """
+    import os
+    from pathlib import Path
+
+    from .setup_common import KeyFileError, read_key
+
+    environ = os.environ if environ is None else environ
+    key = (environ.get("YANTRIKDB_API_KEY") or "").strip() or None
+    key_file = (environ.get("YANTRIKDB_API_KEY_FILE") or "").strip() or None
+    if not key_file:
+        return key
+    try:
+        file_key = read_key(Path(key_file).expanduser())
+    except KeyFileError as exc:
+        raise ApiKeyConfigError(f"YANTRIKDB_API_KEY_FILE: {exc}") from None
+    if key is not None and not hmac.compare_digest(key, file_key):
+        raise ApiKeyConfigError(
+            "YANTRIKDB_API_KEY and YANTRIKDB_API_KEY_FILE are both set and differ. "
+            "Unset one of them (the service uses YANTRIKDB_API_KEY_FILE)."
+        )
+    return file_key
