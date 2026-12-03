@@ -439,3 +439,29 @@ def test_block_names_real_tools_and_actions():
     assert "reason" in inspect.signature(tools.correct).parameters
     assert re.search(r'session\(action="digest"\)', BLOCK)
     assert re.search(r'memory\(action="chain_head"\)', BLOCK)
+
+
+# ── best-effort warning reads never block connect ─────────────────────
+
+
+def test_unreadable_project_configs_do_not_stop_connect(fake_home, key_file, capsys, monkeypatch, tmp_path):
+    """Found on a real Linux box: `connect` run from a directory whose
+    .mcp.json the user cannot read (e.g. /root) crashed with PermissionError
+    inside the warning-only project-scope check."""
+    proj = tmp_path / "someone-elses-dir"
+    for rel in (".mcp.json", ".codex/config.toml", ".code_puppy/mcp_servers.json", ".cursor/mcp.json"):
+        (proj / rel).parent.mkdir(parents=True, exist_ok=True)
+        (proj / rel).write_text("{}")
+    real = connect.sc.read_text
+
+    def guarded(path):
+        if str(path).startswith(str(proj)):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(connect.sc, "read_text", guarded)
+    (fake_home / ".codex").mkdir(exist_ok=True)
+    code, out, err = run(["claude", "codex", "code-puppy", "cursor"], capsys, cwd=proj)
+    assert code == 0, err
+    assert json.loads((fake_home / ".claude.json").read_text())["mcpServers"]["yantrikdb"]["url"] == URL
+    assert "Traceback" not in out + err

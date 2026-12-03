@@ -225,9 +225,12 @@ def _claude_warnings(s: Session, data: dict | None) -> None:
 
 
 def _load_json_quiet(path: Path) -> dict | None:
+    """Best-effort read for warnings only: an unreadable or malformed file
+    (another user's directory, a permission error, bad encoding) must never
+    stop `connect`; it just means there is nothing to warn about."""
     try:
         return _load_json(path)
-    except ConnectError:
+    except (ConnectError, OSError, UnicodeDecodeError):
         return None
 
 
@@ -423,7 +426,10 @@ def connect_codex(s: Session) -> None:
 
 
 def _proj_has_codex(path: Path) -> bool:
-    text = sc.read_text(path)
+    try:
+        text = sc.read_text(path)
+    except (OSError, UnicodeDecodeError):
+        return False  # best-effort warning check; never block `connect`
     if not text:
         return False
     return any(_OUR_HEADER.match(ln) for ln in text.splitlines())
