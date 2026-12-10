@@ -936,6 +936,7 @@ def recall(
     until: str | None = None,
     refine_from: str | None = None,
     refine_exclude: list[str] | None = None,
+    skip_reinforce: bool = False,
     ctx: Context = None,
 ) -> str:
     """Search memories by semantic similarity, or refine low-confidence results.
@@ -946,8 +947,9 @@ def recall(
 
     ORDER: "recency" | "first_mention" (alias "chronological") |
     "certainty". Re-sorts the top_k already found; hints omitted.
-    (Relevance feedback moved to memory(action="feedback") in v0.10 — recall
-    is now purely read-only.)
+    (Relevance feedback moved to memory(action="feedback") in v0.10. Recall
+    still counts each hit as accessed, which later ranking reads; pass
+    skip_reinforce=True to read without that.)
 
     WHEN TO USE: conversation start (summarize the user's first message); when
     the user references past decisions, people, preferences, or "last time";
@@ -991,6 +993,9 @@ def recall(
         until: Window end (same formats; default now). Alone = up to then.
         refine_from: Original query text to refine from. query becomes the refinement.
         refine_exclude: Memory IDs to exclude when refining.
+        skip_reinforce: Read without counting the hits as accessed. For
+            automated reads (hooks, audits, evaluations) that should not
+            make what they return rank higher next time.
     """
     db = _get_db(ctx)
 
@@ -1025,6 +1030,27 @@ def recall(
             "memory(action='feedback', rid=..., feedback='relevant'|"
             "'irrelevant') in v0.10 — recall is now read-only.)"
         )
+
+    # skip_reinforce: refused where it can't be honoured, never ignored. A
+    # caller that asked not to touch access counts and got them bumped
+    # would skew exactly the ranking signal it was trying to leave alone.
+    reinforce_kw = {}
+    if skip_reinforce:
+        if refine_from:
+            raise ToolError("skip_reinforce cannot be combined with refine_from: the engine's "
+                            "refine path has no such option")
+        import inspect as _inspect
+
+        for _m in ("recall", "recall_with_response"):
+            try:
+                _ok = "skip_reinforce" in _inspect.signature(getattr(db, _m)).parameters
+            except (AttributeError, ValueError, TypeError):
+                _ok = False
+            if not _ok:
+                return _err("skip_reinforce needs the embedded engine; this backend "
+                            f"({type(db).__name__}) would count the hits as accessed "
+                            "anyway. Nothing was read.")
+        reinforce_kw = {"skip_reinforce": True}
 
     # Refine mode
     if refine_from:
@@ -1088,6 +1114,7 @@ def recall(
             order=order,
             time_window=time_window,
             **rerank_kw,
+            **reinforce_kw,
         )
         response = {
             "results": rows or [],
@@ -1101,6 +1128,7 @@ def recall(
             namespace=namespace, domain=domain, source=source,
             time_window=time_window,
             **rerank_kw,
+            **reinforce_kw,
         )
     # Relative score cutoff, applied CLIENT-SIDE on purpose.
     #
