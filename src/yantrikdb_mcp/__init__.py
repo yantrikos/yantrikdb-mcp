@@ -15,7 +15,7 @@ _ENV_HELP = """\
 Environment variables:
   YANTRIKDB_DB_PATH          Database file path (default: ~/.yantrikdb/memory.db)
   YANTRIKDB_TOOL_PROFILE     Advertised tool set: full (all 21) | core (10 golden-path, ~36% smaller schema)
-  YANTRIKDB_MCP_UPDATES      1 = remember(updates=<rid>): a new version supersedes the old one (default: off)
+  YANTRIKDB_MCP_UPDATES      1 = remember(updates=<rid> / key=<name>): a new version supersedes the old one (default: off)
   YANTRIKDB_EMBEDDER         Embedder backend: auto|bundled|onnx|multilingual (default: auto)
   YANTRIKDB_EMBEDDING_MODEL  Sentence transformer model (default: all-MiniLM-L6-v2)
   YANTRIKDB_EMBEDDING_DIM    Embedding dimension (default: 384)

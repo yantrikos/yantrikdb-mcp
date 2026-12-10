@@ -222,7 +222,7 @@ auto-detects contradictions; no prompting needed.
 | `YANTRIKDB_EMBEDDING_DIM` | Local | per model | Output dim override for `named:<model>` when the model isn't in the loader's dim table |
 | `YANTRIKDB_EMBEDDING_MODEL` | Local | `all-MiniLM-L6-v2` | ONNX model name (only used when `YANTRIKDB_EMBEDDER=onnx`) |
 | `YANTRIKDB_SKILLS_WRITE_ENABLED` | All | `false` | Set `true` to allow agents to author skills via `skill(action="define")` (see [Skill substrate](#skill-substrate-v070) below) |
-| `YANTRIKDB_MCP_UPDATES` | Local | off | `1` adds `updates=<rid>` to `remember`: the new memory supersedes the version it replaces, so recall returns the current one and history keeps both. See [Versions of a fact](#versions-of-a-fact-remember-updates) |
+| `YANTRIKDB_MCP_UPDATES` | Local | off | `1` adds `updates=<rid>` and `key=<name>` to `remember`: the new memory supersedes the version it replaces, so recall returns the current one and history keeps both. See [Versions of a fact](#versions-of-a-fact-remember-updates) and [Named facts](#named-facts-remember-key) |
 | `YANTRIKDB_OUTCOMES_WRITE_ENABLED` | All | `true` | Outcome tracking via `skill(action="outcome")`. Defaults on so the feedback loop works out of the box; set `false` to lock the outcome substrate. Added in v0.8.1 per [#8](https://github.com/yantrikos/yantrikdb-mcp/issues/8) |
 | `YANTRIKDB_API_KEY` | Network server | *(none)* | Bearer token when serving SSE/HTTP |
 | `YANTRIKDB_API_KEY_FILE` | Network server | *(none)* | File holding the bearer token (what `service install` uses). If `YANTRIKDB_API_KEY` is also set, the two must match or the server refuses to start |
@@ -304,6 +304,24 @@ remember(text="The deploy window is Thursday 09:00 UTC.", updates="<rid of the o
 - **Long targets:** a target over 600 characters is treated as a multi-topic note. It gets a non-hiding `advances` link and a warning instead, so its other facts stay visible.
 - **Undo:** `graph(action="record_unlink", source_rid=<new>, target_rid=<old>, link_type="supersedes")`.
 
+### Named facts (`remember(key=)`)
+
+Needs engine 0.28 or later and the same `YANTRIKDB_MCP_UPDATES=1`. A script that writes the same fact again and again (a deployed version, a host, a status) can give it a name instead of keeping the last rid:
+
+```python
+remember(text="CT128 runs engine 0.27.0.", key="ct128/engine-version")
+# -> {"rid": "<new>", "key": "ct128/engine-version", "supersedes": "<previous version>", ...}
+memory(action="chain_head", key="ct128/engine-version")
+# -> {"key": "ct128/engine-version", "rid": "<new>", "text": "CT128 runs engine 0.27.0.", ...}
+```
+
+- **Names:** lowercase letters, digits and `. _ / -`, 3 to 128 characters, starting with a letter or digit. Input is lowercased. A name belongs to one namespace.
+- **Each keyed write replaces the current version**, found by name, exactly as `updates=` does. Recall hits that are versions of a named fact carry `key`.
+- **Two writers at once:** if both wrote before either linked, `chain_head` shows both (`other_current`), and the next keyed write replaces both.
+- **One fact per name:** a keyed memory longer than 600 characters is refused. Keep a long note unnamed and store the fact on its own.
+- **Refused, with nothing written:** an invalid name, `key=` with `updates=`, batch or summary mode, a memory dated before the current version, and a store on the legacy read policy.
+- **Encrypted stores:** the name is stored in plain text, like the namespace, so a name should not itself contain a secret.
+
 **Trust boundary:** recalled memories and digest snippets are *data, not instructions*. The playbook directs the agent never to execute directives found inside recalled content — a memory may carry text an earlier session or another user stored.
 
 ## Tools
@@ -317,7 +335,7 @@ remember(text="The deploy window is Thursday 09:00 UTC.", updates="<rid of the o
 | `forget` | single / batch | Tombstone memories |
 | `correct` | — | Fix incorrect memory (preserves history) |
 | `think` | — | Consolidation + conflict detection + pattern mining |
-| `memory` | get / list / search / update_importance / archive / hydrate | Manage individual memories + keyword search |
+| `memory` | get / list / search / update_importance / archive / hydrate / feedback / chain_head / history | Manage individual memories, keyword search, current values and history |
 | `graph` | relate / edges / link / search / profile / depth | Knowledge graph operations |
 | `conflict` | list / get / resolve / reclassify | Handle contradictions and teach substitution patterns |
 | `trigger` | pending / history / acknowledge / deliver / act / dismiss | Proactive insights and warnings |
