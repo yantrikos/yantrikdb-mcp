@@ -947,10 +947,6 @@ def recall(
 
     ORDER: "recency" | "first_mention" (alias "chronological") |
     "certainty". Re-sorts the top_k already found; hints omitted.
-    (Relevance feedback moved to memory(action="feedback") in v0.10. Recall
-    still counts each hit as accessed, which later ranking reads; pass
-    skip_reinforce=True to read without that.)
-
     WHEN TO USE: conversation start (summarize the user's first message); when
     the user references past decisions, people, preferences, or "last time";
     when unsure about something the user assumes you know. Refine when first
@@ -962,17 +958,13 @@ def recall(
     use temporal(action="range") or since/until here — those words name the
     time frame, not the content; bare similarity cannot see the window.
 
-    QUERY: one short natural-language sentence (5-10 words), NOT a keyword
-    list — keyword stuffing degrades quality. One focused question per call;
-    separate calls for separate topics.
-
     TRUST SIGNALS: each hit's `why_retrieved` may carry staleness warnings
     ("aged", "rarely confirmed", "superseded by a newer record"). Treat
     flagged hits as weak evidence — prefer fresher results or chain_head,
     and note the flag if you act on one anyway.
 
     Args:
-        query: Short natural language sentence (5-10 words). NOT a keyword list.
+        query: Short natural language sentence (5-10 words). NOT a keyword list. One question per call.
         top_k: Max results (default 10). 3-5 for focused, 10-20 for broad.
         memory_type: Filter: "semantic", "episodic", "procedural".
         domain: Filter: "work", "preference", "architecture", "people", etc.
@@ -993,9 +985,7 @@ def recall(
         until: Window end (same formats; default now). Alone = up to then.
         refine_from: Original query text to refine from. query becomes the refinement.
         refine_exclude: Memory IDs to exclude when refining.
-        skip_reinforce: Read without counting the hits as accessed. For
-            automated reads (hooks, audits, evaluations) that should not
-            make what they return rank higher next time.
+        skip_reinforce: Don't count the hits as accessed (for hooks, audits, evals).
     """
     db = _get_db(ctx)
 
