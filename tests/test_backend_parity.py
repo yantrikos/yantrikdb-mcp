@@ -99,6 +99,11 @@ HASATTR_GUARDED = {
     # pass the probe, record the text, then raise — a write with dropped
     # facts, which is the outcome the probe exists to prevent.
     "attach_claims",
+    # tools._plan_succession(): `updates=` is refused BEFORE any write when
+    # the db lacks status_read_policy (the HTTP backend has no endpoint for
+    # it). A stub would pass the probe and record the new version, and the
+    # caller would believe the old one was hidden.
+    "status_read_policy",
 }
 
 
