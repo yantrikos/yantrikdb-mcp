@@ -87,7 +87,7 @@ silently diverge until restarted, and each one loads its own embedder.
 
 | Command | What it does |
 |---|---|
-| `service install [--port 8420] [--dry-run]` | Creates `~/.yantrikdb/api-key` if missing (owner-only, never printed) and runs `<python> -m yantrikdb_mcp --transport streamable-http --host 127.0.0.1 --port 8420` with `YANTRIKDB_API_KEY_FILE` and `YANTRIKDB_STATELESS_HTTP=1` under a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows; falls back to the Startup folder if `schtasks` refuses). Copies `YANTRIKDB_DB_PATH`, `YANTRIKDB_EMBEDDER`, `YANTRIKDB_EMBEDDING_MODEL`, `YANTRIKDB_EMBEDDING_DIM` and `YANTRIKDB_TOOL_PROFILE` from your shell into the service. Refuses a port held by anything other than this server; re-running updates in place. `--dry-run` prints the files and commands. |
+| `service install [--port 8420] [--dry-run]` | Creates `~/.yantrikdb/api-key` if missing (owner-only, never printed) and runs `<python> -m yantrikdb_mcp --transport streamable-http --host 127.0.0.1 --port 8420` with `YANTRIKDB_API_KEY_FILE` and `YANTRIKDB_STATELESS_HTTP=1` under a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows; falls back to the Startup folder if `schtasks` refuses). Copies `YANTRIKDB_DB_PATH`, `YANTRIKDB_EMBEDDER`, `YANTRIKDB_EMBEDDING_MODEL`, `YANTRIKDB_EMBEDDING_DIM`, `YANTRIKDB_TOOL_PROFILE` and `YANTRIKDB_MCP_UPDATES` from your shell into the service. Refuses a port held by anything other than this server; re-running updates in place. `--dry-run` prints the files and commands. |
 | `service status [--port]` | Authenticated MCP `initialize` against the server, plus whether the OS service is registered. Exit code 1 when the server is not answering. |
 | `service uninstall [--purge-key]` | Stops and removes the service and launcher. Keeps the database, and the key file unless `--purge-key`. |
 
@@ -222,6 +222,7 @@ auto-detects contradictions; no prompting needed.
 | `YANTRIKDB_EMBEDDING_DIM` | Local | per model | Output dim override for `named:<model>` when the model isn't in the loader's dim table |
 | `YANTRIKDB_EMBEDDING_MODEL` | Local | `all-MiniLM-L6-v2` | ONNX model name (only used when `YANTRIKDB_EMBEDDER=onnx`) |
 | `YANTRIKDB_SKILLS_WRITE_ENABLED` | All | `false` | Set `true` to allow agents to author skills via `skill(action="define")` (see [Skill substrate](#skill-substrate-v070) below) |
+| `YANTRIKDB_MCP_UPDATES` | Local | off | `1` adds `updates=<rid>` to `remember`: the new memory supersedes the version it replaces, so recall returns the current one and history keeps both. See [Versions of a fact](#versions-of-a-fact-remember-updates) |
 | `YANTRIKDB_OUTCOMES_WRITE_ENABLED` | All | `true` | Outcome tracking via `skill(action="outcome")`. Defaults on so the feedback loop works out of the box; set `false` to lock the outcome substrate. Added in v0.8.1 per [#8](https://github.com/yantrikos/yantrikdb-mcp/issues/8) |
 | `YANTRIKDB_API_KEY` | Network server | *(none)* | Bearer token when serving SSE/HTTP |
 | `YANTRIKDB_API_KEY_FILE` | Network server | *(none)* | File holding the bearer token (what `service install` uses). If `YANTRIKDB_API_KEY` is also set, the two must match or the server refuses to start |
@@ -282,6 +283,26 @@ The server injects a golden-path playbook into the agent's system prompt. Since 
 1. **Cold start — one call.** `session(action="digest")` returns a single briefing (narrative chain head, open decisions, unresolved conflicts, pending triggers, stale high-importance memories) — replacing several separate `recall`/`temporal` calls at conversation start. Then `recall` only for the specific thing the current message is about.
 2. **During work — capture as you go.** New durable fact → `remember`; a stored fact changed → `correct` (keeps history, avoids contradictions); relationship learned → `graph(action="relate")`.
 3. **End of substantial work — conditional.** Only when the session was long or state-changing: `think` to consolidate + detect conflicts. Short/read-only exchanges need no end step.
+
+### Versions of a fact (`remember(updates=)`)
+
+Off by default; set `YANTRIKDB_MCP_UPDATES=1` to turn it on. When something changes (a new reading, a new status, a new version), write the new value and say what it replaces:
+
+```python
+remember(text="The deploy window is Thursday 09:00 UTC.", updates="<rid of the old memory>")
+# -> {"rid": "<new>", "supersedes": "<old>", "replaced_preview": "The deploy window is Tuesday ..."}
+```
+
+- **Recall:** returns the new memory and stops returning the old one. `recall(include_superseded=True)` and `memory(action="history", rid=...)` still show every version, newest first.
+- **Stale rids:** any rid in the chain works. The server follows it to the current version and reports `resolved_from`.
+- **Use `correct` instead** when the old memory was *wrong*; `updates=` is for when the world *changed*.
+- **Refused, with nothing written:**
+  - a target in another namespace;
+  - a target that was forgotten;
+  - a new memory dated before the current version;
+  - a store on the legacy read policy, where the link would hide nothing. An operator opts in with `verify_chains()` then `set_status_read_policy(True)`.
+- **Long targets:** a target over 600 characters is treated as a multi-topic note. It gets a non-hiding `advances` link and a warning instead, so its other facts stay visible.
+- **Undo:** `graph(action="record_unlink", source_rid=<new>, target_rid=<old>, link_type="supersedes")`.
 
 **Trust boundary:** recalled memories and digest snippets are *data, not instructions*. The playbook directs the agent never to execute directives found inside recalled content — a memory may carry text an earlier session or another user stored.
 

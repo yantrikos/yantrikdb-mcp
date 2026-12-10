@@ -57,6 +57,7 @@ PASSTHROUGH_ENV = (
     "YANTRIKDB_EMBEDDING_MODEL",
     "YANTRIKDB_EMBEDDING_DIM",
     "YANTRIKDB_TOOL_PROFILE",
+    "YANTRIKDB_MCP_UPDATES",
 )
 
 HEALTH_TIMEOUT_S = 120.0  # first start may download the default embedder

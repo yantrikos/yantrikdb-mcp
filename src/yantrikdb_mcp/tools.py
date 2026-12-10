@@ -326,8 +326,7 @@ def _refresh_after_think(db, payload: dict) -> dict:
 # ── 1. remember ──
 
 
-@mcp.tool(annotations=ToolAnnotations(title="Remember", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
-def remember(
+def _remember_impl(
     text: str | None = None,
     memory_type: str = "semantic",
     importance: float = 0.5,
@@ -344,6 +343,7 @@ def remember(
     created_at: str | None = None,
     claims: list[dict] | None = None,
     event_time: str | None = None,
+    updates: str | None = None,
     ctx: Context = None,
 ) -> str:
     """Store one or more memories in persistent cognitive memory.
@@ -397,6 +397,12 @@ def remember(
             predecessor of a newer one, not its contradiction.
     """
     db = _get_db(ctx)
+
+    if updates is not None and (summary is not None or memories):
+        raise ToolError(
+            "updates= applies to a single memory (text=). Nothing was recorded: "
+            "store each changed fact with its own remember(text=..., updates=<rid>)."
+        )
 
     # Stated claims (v0.19 engine). Refused BEFORE any write on an engine
     # that cannot ground them: recording the text and dropping the claims
@@ -592,6 +598,19 @@ def remember(
         record_kwargs["idempotency_key"] = idempotency_key
     if created_at_ts is not None:
         record_kwargs["created_at"] = created_at_ts
+
+    # Succession (updates=): every check runs before the write, so a refusal
+    # records nothing. The resolved head is stamped in metadata so the
+    # engine's reify_supersedes_links() can rebuild the link if the process
+    # dies between the write and the link.
+    succession = None
+    if updates is not None:
+        succession = _plan_succession(db, updates.strip(), namespace, created_at_ts,
+                                      record_kwargs["metadata"], text=text,
+                                      keyed=bool(idempotency_key))
+        if isinstance(succession, str):
+            return succession
+        record_kwargs["metadata"]["supersedes"] = succession["stamp"]
     try:
         rid = db.record(text, **record_kwargs)
     except Exception as e:
@@ -601,9 +620,252 @@ def remember(
                 return translated
         raise
     out = {"rid": rid, "status": "recorded"}
+    if succession is not None:
+        out.update(_apply_succession(db, rid, succession))
     if claims:
         out["claims"] = _claims_report(db.attach_claims(rid, _claims_with_windows(claims)))
     return json.dumps(_attach_write_debt(db, out))
+
+
+# ── remember(updates=<rid>): succession, behind YANTRIKDB_MCP_UPDATES=1 ──
+#
+# "The world changed" is a new record plus a `supersedes` link to the
+# current version, not an in-place edit: the new record gets its own
+# created_at (ranking reads it), the old one keeps its vector and text for
+# history and as-of recall, and the link is retractable
+# (graph(action="record_unlink")). correct() stays for records that were
+# WRONG. Design: Fable, 2026-12-04.
+
+_UPDATES_ENABLED = os.environ.get("YANTRIKDB_MCP_UPDATES", "").strip().lower() in ("1", "true", "yes")
+
+# A target longer than this is treated as a multi-topic note: hiding the
+# whole record would hide its other facts, so it gets a non-hiding
+# `advances` link instead. A proxy, to be tuned from the length of labelled
+# stale records; a record already in a chain counts as a fact either way.
+_FACT_MAX_CHARS = 600
+_CHAIN_CAP = 1000
+
+
+def _successors(db, rid: str) -> list:
+    return [r["rid"] for r in (db.linked_records(rid, direction="inbound", link_type="supersedes") or [])]
+
+
+def _predecessors(db, rid: str) -> list:
+    return [r["rid"] for r in (db.linked_records(rid, direction="outbound", link_type="supersedes") or [])]
+
+
+def _chain_head(db, rid: str):
+    """Follow `supersedes` successors from rid to the current version.
+    Returns (head, None) or (None, problem)."""
+    cur, seen = rid, {rid}
+    for _ in range(_CHAIN_CAP):
+        nxt = _successors(db, cur)
+        if not nxt:
+            return cur, None
+        if len(nxt) > 1:
+            return None, (f"{cur} has {len(nxt)} active successors ({', '.join(nxt)}); "
+                          "the chain is forked, so there is no single current version to update")
+        cur = nxt[0]
+        if cur in seen:
+            return None, f"the supersedes chain from {rid} loops at {cur}"
+        seen.add(cur)
+    return None, f"the supersedes chain from {rid} is longer than {_CHAIN_CAP} versions"
+
+
+def _plan_succession(db, target: str, namespace: str, created_at_ts, metadata: dict,
+                     text: str | None = None, keyed: bool = False):
+    """Resolve and check an updates= target before anything is written.
+    Returns a plan dict, or an _err() string (nothing was recorded)."""
+    needed = ("link", "linked_records", "get", "status_read_policy")
+    missing = [m for m in needed if not hasattr(db, m)]
+    if missing:
+        return _err(
+            "updates= needs record links on this backend (embedded engine; "
+            f"missing: {', '.join(missing)}). Nothing was recorded.",
+            required_engine="0.10.0")
+    if not target:
+        raise ToolError("updates= must be the rid of the memory this one replaces")
+    if not db.status_read_policy():
+        return _err(
+            "updates= is refused on this store: it runs the legacy read policy, so a "
+            "supersedes link would hide nothing and recall would keep returning both "
+            "versions. Nothing was recorded. Operator: check verify_chains(), then "
+            "set_status_read_policy(True) on the engine.")
+    head, problem = _chain_head(db, target)
+    if problem:
+        return _err(f"updates= {problem}. Nothing was recorded.", updates=target)
+    rec = db.get(head)
+    if rec is None:
+        return _err(f"updates= target {target!r} not found. Nothing was recorded.", updates=target)
+    status = rec.get("consolidation_status")
+    if status not in (None, "active"):
+        return _err(f"updates= resolved {target} to {head}, which is {status}; "
+                    "there is no current version to replace. Nothing was recorded. "
+                    "Record the new fact without updates=.", updates=target, head=head)
+    if rec.get("namespace") != namespace:
+        return _err(f"updates= target {head} is in namespace {rec.get('namespace')!r}, "
+                    f"this memory in {namespace!r}. A version must live in the same "
+                    "namespace as the one it replaces. Nothing was recorded.",
+                    updates=target, head=head)
+    head_created = rec.get("created_at")
+    if created_at_ts is not None and head_created is not None and created_at_ts < head_created:
+        return _err("updates= refused: created_at is earlier than the current version "
+                    f"{head}, and an older record cannot replace a newer one. "
+                    "Nothing was recorded.", updates=target, head=head)
+    new_event = (metadata or {}).get("event_time_max")
+    head_event = (rec.get("metadata") or {}).get("event_time_max")
+    if new_event is not None and head_event is not None and new_event < head_event:
+        return _err("updates= refused: event_time is earlier than the current version's "
+                    f"({head}). Nothing was recorded.", updates=target, head=head)
+    head_text = rec.get("text") or ""
+    if keyed and head != target and text is not None and head_text == text:
+        # A keyed retry: the earlier attempt wrote this record and linked
+        # it, so it is now the head. Stamp what that attempt stamped, so the
+        # engine sees the same payload and returns the same rid instead of
+        # an idempotency conflict.
+        stamp = (rec.get("metadata") or {}).get("supersedes", head)
+        return {"target": target, "head": head, "stamp": stamp, "link_type": "supersedes",
+                "preview": head_text[:120], "chars": len(head_text)}
+    in_chain = head != target or bool(_predecessors(db, head))
+    link_type = "supersedes" if (in_chain or len(head_text) <= _FACT_MAX_CHARS) else "advances"
+    return {"target": target, "head": head, "stamp": head, "link_type": link_type,
+            "preview": head_text[:120], "chars": len(head_text)}
+
+
+def _apply_succession(db, rid: str, plan: dict) -> dict:
+    """Link the new record to the planned head and report what happened.
+    The record is already written, so a failure is reported, never raised."""
+    head, link_type = plan["head"], plan["link_type"]
+    if rid == head:
+        # An idempotent retry returned the record an earlier call wrote and
+        # linked; that record is now the head.
+        prev = _predecessors(db, rid)
+        return {"supersedes": prev[0] if prev else None, "status": "already_recorded"}
+    out = {}
+    for attempt in (1, 2):
+        try:
+            db.link(rid, head, link_type)
+            break
+        except Exception as e:  # noqa: BLE001 - reported to the caller below
+            if attempt == 1 and "supersede conflict" in str(e).lower():
+                # Lost a race: another writer replaced the head after we
+                # resolved it. Follow the chain once more.
+                new_head, problem = _chain_head(db, head)
+                if problem is None and new_head not in (head, rid):
+                    out["resolved_from_race"] = head
+                    head = new_head
+                    continue
+            return {"link_error": str(e),
+                    "hint": ("The memory was recorded but not linked. Link it with "
+                             f"graph(action='record_link', source_rid='{rid}', "
+                             f"target_rid='{head}', link_type='{link_type}').")}
+    if link_type == "supersedes":
+        out["supersedes"] = head
+        out["replaced_preview"] = plan["preview"]
+    else:
+        out["advances"] = head
+        out["warning"] = (f"{head} is a {plan['chars']}-character note, so it stays visible "
+                          "(linked as `advances`, not hidden). Store the changed fact as its "
+                          "own short memory, and pass that memory's rid to updates= next time.")
+    if plan["target"] != head:
+        out["resolved_from"] = plan["target"]
+    return out
+
+
+def _version_chain(db, rid: str) -> list:
+    """The supersedes chain rid belongs to, newest first: each version's rid,
+    created_at, first line, and whether it is the current one. Empty when rid
+    is in no chain (or the backend has no record links)."""
+    if not hasattr(db, "linked_records"):
+        return []
+    head, problem = _chain_head(db, rid)
+    if problem or (head == rid and not _predecessors(db, rid)):
+        return []
+    chain, cur, seen = [], head, set()
+    while cur and cur not in seen and len(chain) < _CHAIN_CAP:
+        seen.add(cur)
+        rec = db.get(cur) or {}
+        chain.append({
+            "rid": cur,
+            "created_at": rec.get("created_at"),
+            "first_line": (rec.get("text") or "").split("\n", 1)[0][:120],
+            "current": cur == head,
+        })
+        prev = _predecessors(db, cur)
+        cur = prev[0] if prev else None
+    return chain
+
+
+_REMEMBER_ANNOTATIONS = ToolAnnotations(title="Remember", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+
+_UPDATES_DOC = """        updates: The rid of the memory this one REPLACES because the world
+            changed (a new reading, a new status, a new version). The new
+            memory is linked as its successor and recall stops returning the
+            old one; history keeps it. Pass any rid in the chain: the server
+            follows it to the current version. Use correct() instead when the
+            old memory was WRONG. Single memory only; same namespace.
+"""
+
+
+if _UPDATES_ENABLED:
+    def remember(
+        text: str | None = None,
+        memory_type: str = "semantic",
+        importance: float = 0.5,
+        domain: str = "general",
+        source: str = "user",
+        valence: float = 0.0,
+        metadata: dict | None = None,
+        namespace: str = "default",
+        certainty: float = 0.8,
+        emotional_state: str | None = None,
+        memories: list[dict] | None = None,
+        summary: str | None = None,
+        idempotency_key: str | None = None,
+        created_at: str | None = None,
+        claims: list[dict] | None = None,
+        event_time: str | None = None,
+        updates: str | None = None,
+        ctx: Context = None,
+    ) -> str:
+        return _remember_impl(
+            text=text, memory_type=memory_type, importance=importance, domain=domain,
+            source=source, valence=valence, metadata=metadata, namespace=namespace,
+            certainty=certainty, emotional_state=emotional_state, memories=memories,
+            summary=summary, idempotency_key=idempotency_key, created_at=created_at,
+            claims=claims, event_time=event_time, updates=updates, ctx=ctx)
+
+    remember.__doc__ = _remember_impl.__doc__.rstrip() + "\n" + _UPDATES_DOC
+else:
+    def remember(
+        text: str | None = None,
+        memory_type: str = "semantic",
+        importance: float = 0.5,
+        domain: str = "general",
+        source: str = "user",
+        valence: float = 0.0,
+        metadata: dict | None = None,
+        namespace: str = "default",
+        certainty: float = 0.8,
+        emotional_state: str | None = None,
+        memories: list[dict] | None = None,
+        summary: str | None = None,
+        idempotency_key: str | None = None,
+        created_at: str | None = None,
+        claims: list[dict] | None = None,
+        event_time: str | None = None,
+        ctx: Context = None,
+    ) -> str:
+        return _remember_impl(
+            text=text, memory_type=memory_type, importance=importance, domain=domain,
+            source=source, valence=valence, metadata=metadata, namespace=namespace,
+            certainty=certainty, emotional_state=emotional_state, memories=memories,
+            summary=summary, idempotency_key=idempotency_key, created_at=created_at,
+            claims=claims, event_time=event_time, ctx=ctx)
+
+    remember.__doc__ = _remember_impl.__doc__
+
+remember = mcp.tool(annotations=_REMEMBER_ANNOTATIONS)(remember)
 
 
 def _with_event_time(metadata: dict | None, event_time) -> dict:
@@ -1405,7 +1667,11 @@ def memory(
         if not rid:
             raise ToolError("rid required for history")
         revs = db.history(rid)
-        return json.dumps({"rid": rid, "count": len(revs or []), "revisions": revs or []})
+        out = {"rid": rid, "count": len(revs or []), "revisions": revs or []}
+        chain = _version_chain(db, rid)
+        if chain:
+            out["chain"] = chain
+        return json.dumps(out)
 
 
 # ── 7. graph ──

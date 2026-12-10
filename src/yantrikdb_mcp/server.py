@@ -112,6 +112,21 @@ available; install/mount/trust operator-gated. Present only when the engine
 supports packs).
 """
 
+# The one guidance line that changes when remember(updates=) is on.
+_CORRECT_GUIDANCE = """\
+- A previously-stored fact changed → `correct` (NOT a new `remember`). This
+  keeps history and avoids contradictions. `correct` requires a `reason`.
+"""
+_SUCCESSION_GUIDANCE = """\
+- The stored memory was WRONG → `correct(rid, reason)`. It edits in place
+  and keeps a revision history.
+- The world CHANGED (a new reading, status or version) →
+  `remember(text, updates=<rid of the old memory>)`. Recall then returns the
+  new memory instead of the old one, and history keeps both.
+"""
+assert _CORRECT_GUIDANCE in INSTRUCTIONS
+
+
 
 class _LazyDB:
     """Defers SentenceTransformer + YantrikDB init until first tool call.
@@ -287,6 +302,12 @@ async def lifespan(app: MCPServer):
         # the process and is closed exactly once by the atexit hook.
         pass
 
+
+# remember(updates=) is behind YANTRIKDB_MCP_UPDATES=1 (tools.py); the
+# guidance follows the flag so agents are never told to use a parameter
+# the tool doesn't have.
+if os.environ.get("YANTRIKDB_MCP_UPDATES", "").strip().lower() in ("1", "true", "yes"):
+    INSTRUCTIONS = INSTRUCTIONS.replace(_CORRECT_GUIDANCE, _SUCCESSION_GUIDANCE)
 
 mcp = MCPServer("yantrikdb", instructions=INSTRUCTIONS, lifespan=lifespan)
 
