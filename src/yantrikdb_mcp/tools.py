@@ -344,6 +344,7 @@ def _remember_impl(
     claims: list[dict] | None = None,
     event_time: str | None = None,
     updates: str | None = None,
+    key: str | None = None,
     ctx: Context = None,
 ) -> str:
     """Store one or more memories in persistent cognitive memory.
@@ -402,6 +403,16 @@ def _remember_impl(
         raise ToolError(
             "updates= applies to a single memory (text=). Nothing was recorded: "
             "store each changed fact with its own remember(text=..., updates=<rid>)."
+        )
+    if key is not None and (summary is not None or memories):
+        raise ToolError(
+            "key= names a single memory (text=). Nothing was recorded: store each "
+            "named fact with its own remember(text=..., key=...)."
+        )
+    if key is not None and updates is not None:
+        raise ToolError(
+            "Pass key= or updates=, not both. Nothing was recorded. key= already "
+            "replaces the fact's current version."
         )
 
     # Stated claims (v0.19 engine). Refused BEFORE any write on an engine
@@ -611,6 +622,18 @@ def _remember_impl(
         if isinstance(succession, str):
             return succession
         record_kwargs["metadata"]["supersedes"] = succession["stamp"]
+    # Named fact (key=): the same succession, with the current version found
+    # by name instead of by rid. Every check runs before the write.
+    keyed_plan = None
+    if key is not None:
+        keyed_plan = _plan_keyed(db, key, namespace, created_at_ts,
+                                 record_kwargs["metadata"], text=text,
+                                 keyed=bool(idempotency_key))
+        if isinstance(keyed_plan, str):
+            return keyed_plan
+        record_kwargs["metadata"]["fact_key"] = keyed_plan["key"]
+        if keyed_plan["stamp"] is not None:
+            record_kwargs["metadata"]["supersedes"] = keyed_plan["stamp"]
     try:
         rid = db.record(text, **record_kwargs)
     except Exception as e:
@@ -622,6 +645,8 @@ def _remember_impl(
     out = {"rid": rid, "status": "recorded"}
     if succession is not None:
         out.update(_apply_succession(db, rid, succession))
+    if keyed_plan is not None:
+        out.update(_apply_keyed(db, rid, keyed_plan))
     if claims:
         out["claims"] = _claims_report(db.attach_claims(rid, _claims_with_windows(claims)))
     return json.dumps(_attach_write_debt(db, out))
@@ -772,6 +797,121 @@ def _apply_succession(db, rid: str, plan: dict) -> dict:
     return out
 
 
+# ── remember(key=...): named facts (engine 0.28, schema v56) ──
+#
+# A key is a stable name the writer gives one fact ("ct128/engine-version").
+# The engine stores it in metadata.fact_key and an indexed column, and
+# fact_key_heads(key, namespace) returns the version(s) nothing supersedes.
+# A keyed write supersedes every head it finds, so two writers that raced
+# are merged by the next write. Design: Fable, 2026-12-04, slice 2.
+
+
+def _plan_keyed(db, key: str, namespace: str, created_at_ts, metadata: dict,
+                text: str, keyed: bool = False):
+    """Find the named fact's current version(s) and check the write before
+    anything is recorded. Returns a plan dict, or an _err() string."""
+    if not hasattr(db, "fact_key_heads"):
+        return _err("key= needs named facts on this backend (embedded engine 0.28+, "
+                    "fact_key_heads). Nothing was recorded.", required_engine="0.28.0")
+    missing = [m for m in ("link", "get", "status_read_policy") if not hasattr(db, m)]
+    if missing:
+        return _err("key= needs record links on this backend (missing: "
+                    f"{', '.join(missing)}). Nothing was recorded.", required_engine="0.28.0")
+    if not db.status_read_policy():
+        return _err(
+            "key= is refused on this store: it runs the legacy read policy, so a new "
+            "version would not hide the old one and recall would return both. Nothing "
+            "was recorded. Operator: check verify_chains(), then "
+            "set_status_read_policy(True) on the engine.")
+    try:
+        heads = list(db.fact_key_heads(key, namespace))
+    except ValueError as e:
+        raise ToolError(f"key= {e}. Nothing was recorded.") from e
+    canonical = key.strip().lower()
+    declared = (metadata or {}).get("fact_key")
+    if declared is not None and str(declared).strip().lower() != canonical:
+        raise ToolError(f"key={key!r} and metadata.fact_key={declared!r} disagree. "
+                        "Nothing was recorded. Pass the name once, as key=.")
+    if len(text) > _FACT_MAX_CHARS:
+        return _err(f"key= names one fact, and this memory is {len(text)} characters "
+                    f"(the limit is {_FACT_MAX_CHARS}). Nothing was recorded. Store the "
+                    "fact on its own as a short memory, and keep the longer note unnamed.",
+                    key=canonical)
+    plan = {"key": canonical, "namespace": namespace, "heads": heads, "stamp": None,
+            "preview": None}
+    if not heads:
+        return plan
+    newest = db.get(heads[0]) or {}
+    newest_text = newest.get("text") or ""
+    if keyed and newest_text == text:
+        # A keyed retry: the earlier attempt wrote this record, so it is now
+        # a head. Stamp what that attempt stamped, so the engine sees the
+        # same payload and returns the same rid instead of a conflict.
+        plan["stamp"] = (newest.get("metadata") or {}).get("supersedes")
+        return plan
+    for head in heads:
+        rec = newest if head == heads[0] else (db.get(head) or {})
+        head_created = rec.get("created_at")
+        if created_at_ts is not None and head_created is not None and created_at_ts < head_created:
+            return _err(f"key= refused: created_at is earlier than the current version {head}, "
+                        "and an older record cannot replace a newer one. Nothing was recorded.",
+                        key=canonical, head=head)
+        new_event = (metadata or {}).get("event_time_max")
+        head_event = (rec.get("metadata") or {}).get("event_time_max")
+        if new_event is not None and head_event is not None and new_event < head_event:
+            return _err(f"key= refused: event_time is earlier than the current version's "
+                        f"({head}). Nothing was recorded.", key=canonical, head=head)
+    plan["stamp"] = heads[0]
+    plan["preview"] = newest_text[:120]
+    return plan
+
+
+def _apply_keyed(db, rid: str, plan: dict) -> dict:
+    """Supersede every head the plan found (and any a racing writer added
+    since). The record is already written, so failures are reported."""
+    out = {"key": plan["key"]}
+    if not plan["heads"]:
+        return out
+    if plan["heads"] == [rid]:
+        # An idempotent retry returned the record an earlier call wrote and
+        # linked; it is still the only current version.
+        out["status"] = "already_recorded"
+        return out
+    linked, errors, tried = [], [], {rid}
+
+    def _link_all(targets):
+        for head in targets:
+            if head in tried:
+                continue
+            tried.add(head)
+            try:
+                db.link(rid, head, "supersedes")
+                linked.append(head)
+            except Exception as e:  # noqa: BLE001 - reported to the caller below
+                if "supersede conflict" not in str(e).lower():
+                    errors.append((head, str(e)))
+                # A conflict means another writer replaced this head after we
+                # read it; the re-read below links to its successor instead.
+
+    _link_all(plan["heads"])
+    # Lost a race (or another writer added a version meanwhile): every
+    # version still current besides this one is superseded too.
+    _link_all(db.fact_key_heads(plan["key"], plan["namespace"]))
+    if linked:
+        out["supersedes"] = linked[0]
+        if len(linked) > 1:
+            out["also_supersedes"] = linked[1:]
+        if linked[0] == plan["stamp"] and plan["preview"] is not None:
+            out["replaced_preview"] = plan["preview"]
+    if errors:
+        out["link_error"] = "; ".join(f"{h}: {msg}" for h, msg in errors)
+        out["hint"] = ("The memory was recorded but not linked to every earlier version. "
+                       f"Write the fact again with key={plan['key']!r} to merge them, or "
+                       f"link with graph(action='record_link', source_rid='{rid}', "
+                       f"target_rid='{errors[0][0]}', link_type='supersedes').")
+    return out
+
+
 def _version_chain(db, rid: str) -> list:
     """The supersedes chain rid belongs to, newest first: each version's rid,
     created_at, first line, and whether it is the current one. Empty when rid
@@ -804,6 +944,10 @@ _UPDATES_DOC = """        updates: The rid of the memory this one REPLACES becau
             old one; history keeps it. Pass any rid in the chain: the server
             follows it to the current version. Use correct() instead when the
             old memory was WRONG. Single memory only; same namespace.
+        key: A stable name for a fact that changes ("ct128/engine-version";
+            lowercase letters, digits, . _ / -). The new memory replaces the
+            fact's current version, found by name; memory(action="chain_head",
+            key=...) returns it. One short fact (600 chars max).
 """
 
 
@@ -826,6 +970,7 @@ if _UPDATES_ENABLED:
         claims: list[dict] | None = None,
         event_time: str | None = None,
         updates: str | None = None,
+        key: str | None = None,
         ctx: Context = None,
     ) -> str:
         return _remember_impl(
@@ -833,7 +978,7 @@ if _UPDATES_ENABLED:
             source=source, valence=valence, metadata=metadata, namespace=namespace,
             certainty=certainty, emotional_state=emotional_state, memories=memories,
             summary=summary, idempotency_key=idempotency_key, created_at=created_at,
-            claims=claims, event_time=event_time, updates=updates, ctx=ctx)
+            claims=claims, event_time=event_time, updates=updates, key=key, ctx=ctx)
 
     remember.__doc__ = _remember_impl.__doc__.rstrip() + "\n" + _UPDATES_DOC
 else:
@@ -1156,6 +1301,11 @@ def recall(
             "why_retrieved": r["why_retrieved"],
             "emotional_state": r.get("emotional_state"),
         }
+        # Named facts: a hit that is a version of a named fact carries its
+        # key, so the caller can pass it straight back to remember(key=).
+        hit_md = r.get("metadata")
+        if isinstance(hit_md, dict) and isinstance(hit_md.get("fact_key"), str):
+            item["key"] = hit_md["fact_key"]
         # created_at — reported by yantrikdb-core 2026-08-12 as dropped by this
         # projection, and it is the highest-value field we were discarding.
         #
@@ -1530,11 +1680,11 @@ def memory(
     feedback_query: str | None = None,
     feedback_score: float | None = None,
     feedback_rank: int | None = None,
+    key: str | None = None,
     ctx: Context = None,
 ) -> str:
-    """Manage individual memories — get, list, search, update importance, archive,
-    hydrate, relevance feedback, fetch a chain-shaped namespace's head, or query
-    revision history.
+    """Manage individual memories: get, list, search, update importance, archive,
+    hydrate, relevance feedback, a chain's or named fact's current value, history.
 
     ACTIONS:
     - "get":               Retrieve a single memory by rid.
@@ -1543,21 +1693,21 @@ def memory(
     - "update_importance": Change a memory's importance score.
     - "archive":           Move to cold storage.
     - "hydrate":           Restore archived memory.
-    - "feedback":          v0.10 — relevance feedback on a recalled memory
+    - "feedback":          Relevance feedback on a recalled memory
                            (needs rid + feedback="relevant"|"irrelevant").
                            Call after USING a recalled memory; it tunes future
-                           retrieval. (Moved here from recall, which is now
-                           read-only.)
+                           retrieval.
     - "chain_head":        The CURRENT value of a chain-shaped namespace
                            (narrative / decision / config chains). Use this —
                            not recall — for "what is the current/latest X":
                            similarity search favors the most-similar revision,
                            chain_head returns the newest.
-    - "history":           v0.8.0 — revision history for a single rid (needs rid).
+    - "history":           Revision history for a single rid (needs rid).
 
     Args:
-        See action docs above. New args:
-        namespace: Required for chain_head — the chain-shaped namespace.
+        See action docs above. Also:
+        namespace: For chain_head: the chain-shaped namespace.
+        key: For chain_head: a fact's name, as given to remember(key=).
         rid: Required for history/feedback — the record acted on.
         feedback: For feedback — "relevant" or "irrelevant".
         feedback_query: For feedback — the query that surfaced the memory.
@@ -1673,9 +1823,12 @@ def memory(
             return _err(f"Memory '{rid}' not found or already hot")
         return json.dumps({"hydrated": rid, "status": "hot"})
 
+    if action == "chain_head" and key:
+        return _keyed_head(db, key, namespace or "default")
+
     if action == "chain_head":
         if not namespace:
-            raise ToolError("namespace required for chain_head")
+            raise ToolError("namespace (or key) required for chain_head")
         head = db.chain_head(namespace)
         if head is None:
             return _err(f"no chain head in namespace {namespace!r}", namespace=namespace)
@@ -1690,6 +1843,32 @@ def memory(
         if chain:
             out["chain"] = chain
         return json.dumps(out)
+
+
+def _keyed_head(db, key: str, namespace: str) -> str:
+    """memory(action="chain_head", key=...): the named fact's current version."""
+    if not hasattr(db, "fact_key_heads"):
+        return _err("chain_head with key= needs named facts (embedded engine 0.28+).",
+                    required_engine="0.28.0")
+    try:
+        heads = list(db.fact_key_heads(key, namespace))
+    except ValueError as e:
+        raise ToolError(f"key= {e}") from e
+    canonical = key.strip().lower()
+    if not heads:
+        return _err(f"no current memory is named {canonical!r} in namespace {namespace!r}",
+                    key=canonical, namespace=namespace)
+    rec = db.get(heads[0]) or {}
+    out = {"key": canonical, "rid": heads[0], "text": rec.get("text"),
+           "namespace": namespace}
+    created = rec.get("created_at")
+    if created is not None:
+        out["created_at"] = _iso_utc(created)
+    if len(heads) > 1:
+        out["other_current"] = heads[1:]
+        out["note"] = (f"{len(heads)} versions are current (two writers raced). The "
+                       f"newest is shown; the next remember(key={canonical!r}) merges them.")
+    return json.dumps(out)
 
 
 # ── 7. graph ──

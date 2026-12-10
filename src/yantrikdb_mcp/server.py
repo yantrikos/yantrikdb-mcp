@@ -123,6 +123,9 @@ _SUCCESSION_GUIDANCE = """\
 - The world CHANGED (a new reading, status or version) →
   `remember(text, updates=<rid of the old memory>)`. Recall then returns the
   new memory instead of the old one, and history keeps both.
+- A fact you will update again (a version, a host, a status) → give it a
+  name: `remember(text, key="ct128/engine-version")`. Each write with the
+  same key replaces the last; `memory(action="chain_head", key=...)` reads it.
 """
 assert _CORRECT_GUIDANCE in INSTRUCTIONS
 

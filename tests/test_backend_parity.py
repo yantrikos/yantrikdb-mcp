@@ -104,6 +104,10 @@ HASATTR_GUARDED = {
     # it). A stub would pass the probe and record the new version, and the
     # caller would believe the old one was hidden.
     "status_read_policy",
+    # tools._plan_keyed() / _keyed_head(): `key=` is refused BEFORE any write
+    # when the db lacks fact_key_heads (engine < 0.28, or the HTTP backend).
+    # A stub would pass the probe and record a version that replaces nothing.
+    "fact_key_heads",
 }
 
 

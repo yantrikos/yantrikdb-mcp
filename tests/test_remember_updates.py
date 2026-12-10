@@ -54,7 +54,9 @@ def _remember(ctx, text, **kw):
 
 
 def _count(ctx, namespace=NS):
-    return len(_db(ctx).list_memories(limit=1000, namespace=namespace))
+    # list_memories returns {"memories": [...], "total": n, ...}; counting the
+    # dict itself would be a constant and make every "wrote nothing" check pass.
+    return _db(ctx).list_memories(limit=1000, namespace=namespace)["total"]
 
 
 def _recall_rids(ctx, query, **kw):
@@ -347,6 +349,8 @@ def test_flag_off_leaves_the_schema_and_instructions_as_they_were(tmp_path):
     instructions, tools_list = _initialize_and_list(tmp_path, flag=False)
     props, desc = _remember_props(tools_list)
     assert "updates" not in props and "updates:" not in desc
+    # "\n        key:" — the Args entry, not idempotency_key's line.
+    assert "key" not in props and "\n        key:" not in desc
     assert "A previously-stored fact changed" in instructions
     assert "updates=" not in instructions
 
@@ -355,5 +359,7 @@ def test_flag_on_adds_updates_and_says_when_to_use_it(tmp_path):
     instructions, tools_list = _initialize_and_list(tmp_path, flag=True)
     props, desc = _remember_props(tools_list)
     assert "updates" in props and "updates:" in desc
+    assert "key" in props and "\n        key:" in desc
+    assert 'key="ct128/engine-version"' in instructions
     assert "The world CHANGED" in instructions and "updates=" in instructions
     assert "WRONG" in instructions and "A previously-stored fact changed" not in instructions
