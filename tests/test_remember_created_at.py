@@ -90,11 +90,15 @@ def test_backdating_makes_as_of_tell_the_truth(ctx):
                                    as_of=str(time.time()), namespace="hist", ctx=ctx))
 
     assert old_view["count"] == 0, "nothing existed 90 days ago"
-    mid = json.dumps(mid_view["results"])
+    # Match on the record texts only: the serialized results also carry
+    # float timestamps, whose digits can contain "8425" (seen in CI with
+    # created_at 1791768328.2878425).
+    mid = " | ".join(r["text"] for r in mid_view["results"])
     assert "8080" in mid and "8425" not in mid, (
         "at the 30-day cutoff only the backdated memory should exist"
     )
-    assert "8425" in json.dumps(now_view["results"]), "today must see both"
+    now = " | ".join(r["text"] for r in now_view["results"])
+    assert "8080" in now and "8425" in now, "today must see both"
 
 
 def test_bad_date_is_rejected_with_the_grammar(ctx):
