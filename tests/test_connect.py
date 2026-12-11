@@ -441,6 +441,188 @@ def test_block_names_real_tools_and_actions():
     assert re.search(r'memory\(action="chain_head"\)', BLOCK)
 
 
+# ── --url / --key-file: a server elsewhere ────────────────────────────
+
+RURL = "https://memory.example.com/mcp"
+RKEY = "remote-key-" + "y" * 30
+
+
+@pytest.fixture
+def remote_key(tmp_path):
+    """A key file outside ~/.yantrikdb, as for a server on another machine."""
+    path = tmp_path / "secrets" / "remote-api-key"
+    path.parent.mkdir()
+    path.write_text(RKEY + "\n", encoding="utf-8")
+    return path
+
+
+def _remote(**kw):
+    return {"url": RURL, **kw}
+
+
+def test_url_and_key_file_used_by_every_file_writer(fake_home, remote_key, capsys):
+    code, out, err = run(["claude", "codex", "code-puppy", "cursor"], capsys,
+                         **_remote(key_file=remote_key))
+    assert code == 0, err
+    auth = f"Bearer {RKEY}"
+    claude = json.loads((fake_home / ".claude.json").read_text())["mcpServers"]["yantrikdb"]
+    assert claude == {"type": "http", "url": RURL, "headers": {"Authorization": auth}}
+    codex = (fake_home / ".codex" / "config.toml").read_text()
+    assert f'url = "{RURL}"' in codex and f'"Authorization" = "{auth}"' in codex
+    puppy = json.loads((fake_home / ".code_puppy" / "mcp_servers.json").read_text())
+    assert puppy["mcp_servers"]["yantrikdb"]["url"] == RURL
+    assert puppy["mcp_servers"]["yantrikdb"]["headers"] == {"Authorization": auth}
+    cursor = json.loads((fake_home / ".cursor" / "mcp.json").read_text())
+    assert cursor["mcpServers"]["yantrikdb"] == {"url": RURL, "headers": {"Authorization": auth}}
+    assert RKEY not in out + err
+    assert "127.0.0.1" not in out + err
+    assert not (fake_home / ".yantrikdb").exists(), "the local key file is not consulted"
+
+
+def test_url_with_claude_cli(fake_home, remote_key, capsys):
+    r = FakeRunner(which={"claude": "/bin/claude"})
+    code, out, err = run("claude", capsys, runner=r, **_remote(key_file=remote_key))
+    assert code == 0, err
+    assert r.calls == [["/bin/claude", "mcp", "add", "--transport", "http", "--scope", "user",
+                        "yantrikdb", RURL, "--header", f"Authorization: Bearer {RKEY}"]]
+    assert RKEY not in out + err and RURL in out
+
+
+def test_url_print(fake_home, remote_key, capsys):
+    code, out, err = run("print", capsys, url="http://192.168.4.79:8420/mcp", key_file=remote_key)
+    assert code == 0, err
+    assert "# Shared YantrikDB server: http://192.168.4.79:8420/mcp" in out
+    assert str(remote_key) in out
+    assert out.count("http://192.168.4.79:8420/mcp") >= 5  # header + every client section
+    assert "127.0.0.1" not in out and RKEY not in out and "Bearer <redacted>" in out
+    _, out, _ = run("print", capsys, url=RURL, key_file=remote_key, show_key=True)
+    assert f"Bearer {RKEY}" in out
+
+
+def test_key_file_alone_keeps_the_local_url(fake_home, remote_key, capsys):
+    code, _, err = run("cursor", capsys, key_file=remote_key)
+    assert code == 0, err
+    entry = json.loads((fake_home / ".cursor" / "mcp.json").read_text())["mcpServers"]["yantrikdb"]
+    assert entry == {"url": URL, "headers": {"Authorization": f"Bearer {RKEY}"}}
+
+
+@pytest.mark.parametrize("content", [None, "", "  \n"])
+def test_bad_key_file_is_a_clear_error(fake_home, tmp_path, capsys, content):
+    path = tmp_path / "k"
+    if content is not None:
+        path.write_text(content)
+    code, _, err = run(["claude", "cursor"], capsys, **_remote(key_file=path))
+    assert code == 1
+    assert str(path) in err and "service install" not in err
+    assert not (fake_home / ".claude.json").exists()
+    assert not (fake_home / ".cursor").exists()
+
+
+def test_url_without_key_file_or_local_key_points_at_key_file(fake_home, capsys):
+    code, _, err = run("cursor", capsys, **_remote())
+    assert code == 1 and "--key-file" in err
+
+
+@pytest.mark.parametrize("bad, says", [
+    ("ftp://memory.example.com/mcp", "http:// or https://"),
+    ("memory.example.com/mcp", "http:// or https://"),
+    ("memory.example.com:8420/mcp", "http:// or https://"),
+    ("https:///mcp", "no host"),
+    ("https://memory.example.com", "/mcp"),
+    ("https://memory.example.com/", "try --url https://memory.example.com/mcp"),
+    ("https://user:pw@memory.example.com/mcp", "credentials"),
+    ("https://memory.example.com/mcp?token=x", "query"),
+    ("https://memory.example.com/mcp#x", "fragment"),
+    ("https://memory.example.com:99999/mcp", "99999"),
+    ("https://memory.example.com:abc/mcp", "--url"),
+    ("https://memory.example.com/m cp", "spaces"),
+    (" https://memory.example.com/mcp", "spaces"),
+    ("", "spaces"),
+])
+def test_invalid_url_is_refused_and_writes_nothing(fake_home, remote_key, capsys, bad, says):
+    r = FakeRunner(which={"claude": "/bin/claude"})
+    before = sorted(p.relative_to(fake_home) for p in fake_home.rglob("*"))
+    code, out, err = run(["claude", "codex", "code-puppy", "cursor", "print"], capsys,
+                         runner=r, url=bad, key_file=remote_key, instructions=True)
+    assert code != 0
+    assert says in err, err
+    assert r.calls == []
+    assert sorted(p.relative_to(fake_home) for p in fake_home.rglob("*")) == before
+    assert out == ""
+    assert RKEY not in err
+
+
+def test_url_and_port_are_mutually_exclusive(fake_home, remote_key, capsys):
+    code, out, err = run(["cursor", "print"], capsys, url=RURL, port=8420, key_file=remote_key)
+    assert code != 0 and "mutually exclusive" in err and out == ""
+    assert not (fake_home / ".cursor").exists()
+
+
+@pytest.mark.parametrize("url, warns", [
+    ("http://192.168.4.79:8420/mcp", True),
+    ("http://memory.example.com/mcp", True),
+    ("HTTP://memory.example.com/mcp", True),
+    ("https://memory.example.com/mcp", False),
+    ("https://192.168.4.79/mcp", False),
+    ("http://localhost:8420/mcp", False),
+    ("http://127.0.0.1:9000/mcp", False),
+    ("http://[::1]:8420/mcp", False),
+])
+def test_plain_http_to_a_remote_host_warns(fake_home, remote_key, capsys, url, warns):
+    code, _, err = run("cursor", capsys, url=url, key_file=remote_key)
+    assert code == 0, err
+    assert ("unencrypted" in err and "https://" in err) == warns, err
+    entry = json.loads((fake_home / ".cursor" / "mcp.json").read_text())["mcpServers"]["yantrikdb"]
+    assert entry["url"] == url
+
+
+def test_url_dry_run_redacts_and_writes_nothing(fake_home, remote_key, capsys):
+    r = FakeRunner(which={"claude": "/bin/claude"})
+    code, out, err = run(["claude", "codex", "code-puppy", "cursor"], capsys, runner=r,
+                         dry_run=True, instructions=True, **_remote(key_file=remote_key))
+    assert code == 0, err
+    assert r.calls == []
+    assert RKEY not in out + err and "<redacted>" in out and RURL in out
+    assert sorted(p.name for p in fake_home.iterdir()) == []
+    _, out, _ = run("cursor", capsys, dry_run=True, show_key=True, **_remote(key_file=remote_key))
+    assert RKEY in out
+
+
+def test_url_rerun_is_a_noop_and_remove_finds_url_entries(fake_home, remote_key, capsys):
+    clients = ["claude", "codex", "code-puppy", "cursor"]
+    code, _, err = run(clients, capsys, instructions=True, **_remote(key_file=remote_key))
+    assert code == 0, err
+
+    def snapshot():
+        return {p: p.read_bytes() for p in sorted(fake_home.rglob("*")) if p.is_file()}
+
+    snap = snapshot()
+    code, out, err = run(clients, capsys, instructions=True, **_remote(key_file=remote_key))
+    assert code == 0, err
+    assert snapshot() == snap, "a repeated --url run must change nothing (and back up nothing)"
+    assert "updated" not in out and "created" not in out
+
+    # --remove needs neither the URL nor a key: our entries are found by name.
+    code, _, err = run(clients, capsys, remove=True, instructions=True)
+    assert code == 0, err
+    assert "yantrikdb" not in json.loads((fake_home / ".claude.json").read_text())["mcpServers"]
+    assert "yantrikdb" not in (fake_home / ".codex" / "config.toml").read_text()
+    assert "yantrikdb" not in json.loads(
+        (fake_home / ".code_puppy" / "mcp_servers.json").read_text())["mcp_servers"]
+    assert json.loads((fake_home / ".code_puppy" / "mcp_agent_bindings.json").read_text()) == {
+        "bindings": {"code-puppy": {}}}
+    assert "yantrikdb" not in json.loads((fake_home / ".cursor" / "mcp.json").read_text())["mcpServers"]
+    assert "yantrikdb:begin" not in (fake_home / ".claude" / "CLAUDE.md").read_text()
+
+
+def test_switching_local_to_url_replaces_the_entry(fake_home, key_file, remote_key, capsys):
+    run("claude", capsys)
+    code, _, err = run("claude", capsys, **_remote(key_file=remote_key))
+    assert code == 0, err
+    entry = json.loads((fake_home / ".claude.json").read_text())["mcpServers"]["yantrikdb"]
+    assert entry["url"] == RURL and entry["headers"]["Authorization"] == f"Bearer {RKEY}"
+
+
 # ── best-effort warning reads never block connect ─────────────────────
 
 

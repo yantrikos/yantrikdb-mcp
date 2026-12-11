@@ -1,12 +1,13 @@
-"""`yantrikdb-mcp connect <client>` — point MCP clients at the shared local server.
+"""`yantrikdb-mcp connect <client>` — point MCP clients at one shared server.
 
 Every client is registered at USER scope with the streamable-http URL of the
-server `yantrikdb-mcp service install` runs, authenticating with the key from
-~/.yantrikdb/api-key. That makes every workspace and every agent talk to ONE
-server process, so a memory written in one session is visible to the next
-call in any other. (Two stdio processes on one database do not have that
-property: each loads its indexes at open and never sees the other's later
-writes.)
+server `yantrikdb-mcp service install` runs (http://127.0.0.1:<port>/mcp),
+authenticating with the key from ~/.yantrikdb/api-key. `--url` and
+`--key-file` point the same entries at a server elsewhere instead. Either way
+every workspace and every agent talks to ONE server process, so a memory
+written in one session is visible to the next call in any other. (Two stdio
+processes on one database do not have that property: each loads its indexes
+at open and never sees the other's later writes.)
 
 Safety contract, for every file touched:
   - unchanged content is never rewritten (a second run is a no-op);
@@ -26,8 +27,10 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import setup_common as sc
+from ._compat import is_loopback_host
 from .instructions import BLOCK, BlockError, apply_block
 
 CLIENTS = ("claude", "codex", "code-puppy", "cursor", "print")
@@ -48,7 +51,9 @@ class ConnectError(RuntimeError):
 
 @dataclass
 class Options:
-    port: int = sc.DEFAULT_PORT
+    port: int | None = None  # None: sc.DEFAULT_PORT (and leaves --url free)
+    url: str | None = None  # a full MCP endpoint elsewhere; excludes `port`
+    key_file: Path | None = None  # None: ~/.yantrikdb/api-key
     instructions: bool = False
     dry_run: bool = False
     remove: bool = False
@@ -69,15 +74,24 @@ class Session:
         self.changed: list[Path] = []
 
     # ── key ──
+    @property
+    def key_path(self) -> Path:
+        return Path(self.opts.key_file) if self.opts.key_file else sc.key_file_path()
+
     def key(self) -> str:
         if self._key is None:
             try:
-                self._key = sc.read_key(sc.key_file_path())
+                self._key = sc.read_key(self.key_path)
             except sc.KeyFileError as exc:
-                raise ConnectError(
-                    f"{exc}. Run `yantrikdb-mcp service install` first; it creates "
-                    "the key and starts the shared server."
-                ) from None
+                if self.opts.key_file:
+                    hint = "Put the server's API key in that file (one line)."
+                elif self.opts.url:
+                    hint = ("Pass --key-file with a file holding the API key of the server at "
+                            f"{self.opts.url}.")
+                else:
+                    hint = ("Run `yantrikdb-mcp service install` first; it creates the key "
+                            "and starts the shared server.")
+                raise ConnectError(f"{exc}. {hint}") from None
         return self._key
 
     def show(self, text: str) -> str:
@@ -88,7 +102,9 @@ class Session:
 
     @property
     def url(self) -> str:
-        return sc.server_url(self.opts.port)
+        if self.opts.url:
+            return self.opts.url
+        return sc.server_url(self.opts.port if self.opts.port is not None else sc.DEFAULT_PORT)
 
     def auth_header(self) -> str:
         return f"Bearer {self.key()}"
@@ -544,7 +560,7 @@ def connect_print(s: Session) -> None:
         auth = f"Bearer {sc.REDACTED}"
     url = s.url
     s.out("# Shared YantrikDB server: " + url)
-    s.out(f"# Key file: {sc.key_file_path()}"
+    s.out(f"# Key file: {s.key_path}"
           + ("" if s.opts.show_key else "  (key shown as <redacted>; --show-key prints it)"))
     s.out("\n## Claude Code (user scope)")
     s.out(f'claude mcp add --transport http --scope user yantrikdb {url} --header "Authorization: {auth}"')
@@ -570,8 +586,60 @@ HANDLERS: dict[str, Callable[[Session], None]] = {
 }
 
 
+def validate_url(url: str) -> list[str]:
+    """Check a `--url` value. Returns warnings; raises ConnectError if unusable.
+
+    The URL is written verbatim into every client's config, so it is refused
+    rather than repaired: no scheme other than http/https, no missing host,
+    no bare `/` path (the MCP endpoint is a path such as /mcp), and nothing a
+    client config should not carry (credentials, query, fragment, spaces).
+    """
+    if not url or url != url.strip() or any(c.isspace() or ord(c) < 32 for c in url):
+        raise ConnectError(f"--url {url!r}: must be a URL without spaces or control characters")
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018 - raises ValueError on a non-numeric or out-of-range port
+    except ValueError as exc:
+        raise ConnectError(f"--url {url}: {exc}") from None
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ConnectError(f"--url {url}: the scheme must be http:// or https://")
+    host = parts.hostname or ""
+    if not host:
+        raise ConnectError(f"--url {url}: no host name")
+    if parts.username is not None or parts.password is not None:
+        raise ConnectError(f"--url {url}: credentials do not belong in the URL; "
+                           "the key is read from --key-file")
+    if parts.query or parts.fragment or url.endswith(("?", "#")):
+        raise ConnectError(f"--url {url}: the MCP endpoint takes no query or fragment")
+    if parts.path in ("", "/"):
+        base = f"{parts.scheme}://{parts.netloc}"
+        raise ConnectError(
+            f"--url {url}: no endpoint path. The server serves MCP at a path, normally "
+            f"/mcp: try --url {base}/mcp"
+        )
+    warnings = []
+    if parts.scheme.lower() == "http" and not is_loopback_host(host):
+        warnings.append(
+            f"{url} is plain http to a non-loopback host: the bearer token travels "
+            "unencrypted to anyone on the network path. Prefer https:// (a TLS reverse "
+            "proxy in front of the server)."
+        )
+    return warnings
+
+
 def run(clients: list[str], opts: Options, runner: sc.Runner | None = None,
         out: Callable[[str], None] = print) -> int:
+    if opts.url is not None:
+        if opts.port is not None:
+            print("error: --url and --port are mutually exclusive: the port goes in the URL",
+                  file=sys.stderr)
+            return 2
+        try:
+            for message in validate_url(opts.url):
+                sc.warn(message)
+        except ConnectError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     s = Session(opts, runner, out)
     failed = False
     for client in dict.fromkeys(clients):
