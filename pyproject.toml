@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yantrikdb-mcp"
-version = "0.30.0"
+version = "0.31.0"
 description = "YantrikDB — Cognitive memory for AI agents. Persistent semantic recall, knowledge graph, contradiction detection, and procedural learning. Ships as embeddable engine, network database, or MCP server."
 readme = "README.md"
 license = "MIT"
@@ -132,7 +132,7 @@ dependencies = [
     # 0.15.3 — the relicense carried no code change.
     # 0.26 admits the engine's rerank stage (set_reranker / recall(rerank=)),
     # which YANTRIKDB_RERANK=on uses; older engines still work, without it.
-    "yantrikdb>=0.15.4,<0.28.0",
+    "yantrikdb>=0.15.4,<0.29.0",
     # D3 firewall, same rule as the engine pin above — and for the same
     # reason, learned the same way. `mcp[cli]>=1.2.0` was UNBOUNDED, so the
     # day the SDK shipped 2.0.0 it removed `mcp.server.fastmcp` and every
