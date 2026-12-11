@@ -465,6 +465,17 @@ def _remember_impl(
         valid_types = ("semantic", "episodic", "procedural")
         inputs = []
         for i, mem in enumerate(memories):
+            # key= and updates= replace a fact's current version. The batch
+            # path cannot apply either, and dropping them would record an
+            # unnamed copy that recall returns beside the old version. Every
+            # item is checked here, before anything is written.
+            for single_only in ("key", "updates"):
+                if mem.get(single_only) is not None:
+                    raise ToolError(
+                        f"memories[{i}].{single_only} is not supported in a batch. "
+                        "Nothing was recorded: store each named or replacing fact "
+                        f"with its own remember(text=..., {single_only}=...)."
+                    )
             t = (mem.get("text") or "").strip()
             if not t:
                 raise ToolError(f"memories[{i}].text must be non-empty")
@@ -947,7 +958,8 @@ _UPDATES_DOC = """        updates: The rid of the memory this one REPLACES becau
         key: A stable name for a fact that changes ("ct128/engine-version";
             lowercase letters, digits, . _ / -). The new memory replaces the
             fact's current version, found by name; memory(action="chain_head",
-            key=...) returns it. One short fact (600 chars max).
+            key=...) returns it. One short fact (600 chars max). Single
+            memory only: a memories=[...] item with key or updates is refused.
 """
 
 
