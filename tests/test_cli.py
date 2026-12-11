@@ -84,6 +84,20 @@ def test_connect_parses_multiple_clients():
         build_parser().parse_args(["connect", "vim"])
 
 
+def test_connect_parses_url_and_key_file():
+    args = build_parser().parse_args(
+        ["connect", "claude", "--url", "https://h.example/mcp", "--key-file", "/k"])
+    assert args.url == "https://h.example/mcp" and args.key_file == "/k"
+    assert args.port is None, "an unset --port must stay None so --url can exclude it"
+
+
+def test_connect_url_with_port_exits_nonzero(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["connect", "print", "--url", "https://h.example/mcp", "--port", "9000"])
+    assert exc.value.code != 0
+    assert "mutually exclusive" in capsys.readouterr().err
+
+
 def test_subcommand_help_exits_zero():
     for sub in (["service", "--help"], ["connect", "--help"], ["service", "install", "--help"]):
         proc = subprocess.run([sys.executable, "-m", "yantrikdb_mcp", *sub],

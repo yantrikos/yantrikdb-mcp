@@ -22,7 +22,7 @@ Works with Claude Code, Cursor, Windsurf, [Hermes Agent](docs/hermes.md), [Prime
 | | |
 |---|---|
 | **What it is** | An MCP server that gives any MCP-compatible AI agent persistent, structured, queryable memory across sessions |
-| **Install** | `pip install yantrikdb-mcp` |
+| **Install** | `pip install yantrikdb-mcp && yantrikdb-mcp service install`, then `yantrikdb-mcp connect <clients>` ([quick start](#quick-start-recommended)) |
 | **Works with** | Claude Code, Cursor, Windsurf, Continue, Claude Desktop, [Hermes Agent](docs/hermes.md), [Prime Agent](docs/prime-agent.md), any MCP client |
 | **Storage** | Local SQLite at `~/.yantrikdb/memory.db` (or any path; or HTTP cluster) |
 | **Embedder** | The engine's default for new databases (potion-base-8M, 256-dim, downloaded on first use; the bundled 64-dim potion-base-2M when offline), 384-dim ONNX MiniLM (`[onnx]` extra), 256-dim multilingual (101 languages) |
@@ -31,6 +31,30 @@ Works with Claude Code, Cursor, Windsurf, [Hermes Agent](docs/hermes.md), [Prime
 | **Privacy** | All data on your machine. No telemetry. No external services. |
 
 ## Install
+
+### Quick start (recommended)
+
+```bash
+pip install yantrikdb-mcp
+yantrikdb-mcp service install
+yantrikdb-mcp connect claude codex code-puppy --instructions --dry-run   # preview
+yantrikdb-mcp connect claude codex code-puppy --instructions
+yantrikdb-mcp service status
+```
+
+`service install` starts one memory server for your user at login, on
+`127.0.0.1:8420` with a bearer key in `~/.yantrikdb/api-key`. `connect`
+registers that server at user scope with each client you name (`claude`,
+`codex`, `code-puppy`, `cursor`), so every workspace and every agent shares
+one server and sees memories saved in any other session immediately.
+`--instructions` makes YantrikDB the agent's default memory: it adds a marked
+block to the client's global instructions file (`~/.claude/CLAUDE.md`,
+Codex's `AGENTS.md`, code-puppy's `AGENTS.md`). The `--dry-run` line shows the
+diff of every file it would change. Restart the clients afterwards. Details
+and the full flag list: [Configure, option A](#a--shared-local-server-recommended);
+a server on another machine: [Connect to a server elsewhere](#connect-to-a-server-elsewhere).
+
+### Package size and the embedder extra
 
 ```bash
 # Default — ~15-22 MB install (varies by platform), no native ML deps. A new
@@ -43,15 +67,25 @@ pip install yantrikdb-mcp
 pip install 'yantrikdb-mcp[onnx]'
 ```
 
-**Using Claude Code?** Skip the pip step: `/plugin marketplace add
-yantrikos/yantrikdb-mcp` then `/plugin install yantrikdb` — installs straight
-from this repo, no PyPI round-trip.
+### Single-client installs (stdio)
 
-**Using Cursor?** Import this repo directly — Cursor reads the same
-`.cursor-plugin/plugin.json` manifest: Customize -> Plugins -> Import from
-Repo, paste `yantrikos/yantrikdb-mcp` (teams: Dashboard -> Plugins & MCPs ->
-Add Marketplace -> Import from Repo instead). Not yet in Cursor's curated
-marketplace — this is the direct-import path, no review needed.
+These register a stdio server that the client starts itself, one process per
+session, instead of connecting to the shared server. Sessions on the same
+database then do not see each other's new memories until restarted (see
+[option C](#c--single-client-stdio)). Use them only for a single client, and
+not alongside the quick start: `connect claude` warns when it finds the
+Claude Code plugin enabled.
+
+**Claude Code plugin.** `/plugin marketplace add yantrikos/yantrikdb-mcp`
+then `/plugin install yantrikdb` — installs straight from this repo, no PyPI
+round-trip. The plugin runs `uvx yantrikdb-mcp` over stdio.
+
+**Cursor import.** Cursor reads the same `.cursor-plugin/plugin.json`
+manifest (also `uvx yantrikdb-mcp` over stdio): Customize -> Plugins ->
+Import from Repo, paste `yantrikos/yantrikdb-mcp` (teams: Dashboard ->
+Plugins & MCPs -> Add Marketplace -> Import from Repo instead). Not yet in
+Cursor's curated marketplace — this is the direct-import path, no review
+needed. For the shared server, use `yantrikdb-mcp connect cursor` instead.
 
 > **Upgrading from v0.5.x?** Your existing database stays at 384 dim — install
 > the `[onnx]` extra to keep using it transparently. New installs use the
@@ -61,8 +95,8 @@ marketplace — this is the direct-import path, no review needed.
 ## Configure
 
 Three ways to run it. **A** is the right choice for almost everyone on one
-machine; it is what [`llms-install.md`](llms-install.md) has install agents
-recommend.
+machine (it is the [quick start](#quick-start-recommended)); it is what
+[`llms-install.md`](llms-install.md) has install agents recommend.
 
 ### A — Shared local server (recommended)
 
@@ -93,11 +127,17 @@ silently diverge until restarted, and each one loads its own embedder.
 
 #### `connect` reference
 
-`yantrikdb-mcp connect <client>... [--instructions] [--dry-run] [--remove] [--show-key] [--port 8420] [--agent NAME]`
+`yantrikdb-mcp connect <client>... [--instructions] [--dry-run] [--remove] [--show-key] [--port 8420 | --url URL] [--key-file PATH] [--agent NAME]`
+
+By default every client gets `http://127.0.0.1:<port>/mcp` and the key from
+`~/.yantrikdb/api-key`. `--url` sets the full MCP endpoint of a server
+elsewhere instead (http or https, with a path such as `/mcp`; not combined
+with `--port`), and `--key-file` reads the bearer key from another file. See
+[Connect to a server elsewhere](#connect-to-a-server-elsewhere).
 
 | Client | What is written (user scope) |
 |---|---|
-| `claude` | `claude mcp add --transport http --scope user yantrikdb http://127.0.0.1:8420/mcp --header "Authorization: Bearer …"` when the CLI is on PATH, else `mcpServers.yantrikdb` in `~/.claude.json`. `--instructions`: `~/.claude/CLAUDE.md` |
+| `claude` | `claude mcp add --transport http --scope user yantrikdb <url> --header "Authorization: Bearer …"` when the CLI is on PATH, else `mcpServers.yantrikdb` in `~/.claude.json`. `--instructions`: `~/.claude/CLAUDE.md` |
 | `codex` | `[mcp_servers.yantrikdb]` with `url` and `http_headers` in `~/.codex/config.toml` (or `$CODEX_HOME`); the rest of the file is kept byte for byte. `--instructions`: `AGENTS.override.md` if non-empty, else `AGENTS.md` |
 | `code-puppy` | `mcp_servers.yantrikdb` in `~/.code_puppy/mcp_servers.json` (or `$XDG_CONFIG_HOME/code_puppy/`) **and** the binding `bindings.<agent>.yantrikdb.auto_start` in `mcp_agent_bindings.json`; code-puppy skips unbound servers. `--agent` defaults to `code-puppy`. `--instructions`: `AGENTS.md` there |
 | `cursor` | `mcpServers.yantrikdb` in `~/.cursor/mcp.json`. Cursor's global rules are app settings, so `--instructions` prints the block to paste into Settings → Rules → User Rules |
@@ -108,7 +148,8 @@ and written atomically; a second run changes nothing. `connect` warns about
 any `yantrikdb` entry that would keep a separate server alive: stdio
 entries, project `.mcp.json` / `.cursor/mcp.json` / `.codex/config.toml`
 entries, Claude Code local-scope entries and the Claude Code plugin.
-`--remove` deletes our entries (and, with `--instructions`, the block). The
+`--remove` deletes our entries, whichever URL they point at (and, with
+`--instructions`, the block). The
 instruction block is a marked section (`<!-- yantrikdb:begin v1 … -->` …
 `<!-- yantrikdb:end -->`) that tells the agent to use YantrikDB as its
 default memory; text outside the markers is never touched.
@@ -158,6 +199,29 @@ chmod 600 ~/.yantrikdb/api-key
 YANTRIKDB_API_KEY_FILE=~/.yantrikdb/api-key YANTRIKDB_STATELESS_HTTP=1 \
   yantrikdb-mcp --transport streamable-http --host 0.0.0.0 --port 8420
 ```
+
+#### Connect to a server elsewhere
+
+On each machine that should use that server, put the same key in a file
+(owner-only, for example `chmod 600`), then point the clients at the server's
+MCP endpoint with `connect`, exactly as for the local server:
+
+```bash
+yantrikdb-mcp connect claude codex code-puppy --instructions \
+  --url https://<host>/mcp --key-file <path> --dry-run   # preview
+yantrikdb-mcp connect claude codex code-puppy --instructions \
+  --url https://<host>/mcp --key-file <path>
+```
+
+`--url` must be the full endpoint (`http://` or `https://`, a host, and the
+path, normally `/mcp`); `connect` refuses anything else and writes nothing.
+A plain `http://` URL to a host other than `127.0.0.1`, `localhost` or `::1`
+works but prints a warning, because the bearer key then crosses the network
+unencrypted: put the server behind a TLS reverse proxy and use `https://`.
+The key is written only into each client's own config and is never printed
+(`--show-key` overrides that). `yantrikdb-mcp connect print --url … --key-file …`
+prints the snippets for clients `connect` does not edit; the Claude Code form
+is:
 
 ```json
 {

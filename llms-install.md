@@ -121,11 +121,29 @@ Register at user scope in each client:
 Only set `YANTRIKDB_SERVER_URL` / `YANTRIKDB_TOKEN` when the user has given
 you a reachable cluster and a token; without one the server fails.
 
-**Single remote yantrikdb-mcp.** On the server host:
-`YANTRIKDB_API_KEY_FILE=/path/to/key yantrikdb-mcp --transport streamable-http --host 0.0.0.0 --port 8420`,
-behind a TLS reverse proxy. Clients connect to `https://<host>/mcp` with
-header `Authorization: Bearer <key>`. Everyone shares one key and one
-memory; there is no per-user identity.
+**Single remote yantrikdb-mcp.** Everyone shares one key and one memory;
+there is no per-user identity. On the server host:
+`YANTRIKDB_API_KEY_FILE=/path/to/key YANTRIKDB_STATELESS_HTTP=1 yantrikdb-mcp --transport streamable-http --host 0.0.0.0 --port 8420`,
+behind a TLS reverse proxy.
+
+On each client machine, the user needs the server's MCP endpoint (for
+example `https://<host>/mcp`) and a file holding the same key. Ask for both;
+do not ask the user to paste the key into the chat, and never print it.
+Then preview the change for the clients the user uses:
+
+```bash
+yantrikdb-mcp connect claude codex --instructions --url https://<host>/mcp --key-file <path> --dry-run
+```
+
+Clients and `--instructions` are as in Option A step 3. **Show the user the
+diff and the warnings and ask for confirmation.** Then run the same command
+without `--dry-run`. `connect` refuses a URL without `http://`/`https://`, a
+host and a path (normally `/mcp`), and writes nothing in that case. If it
+warns that the URL is plain `http://` to a non-loopback host, tell the user
+the key would cross the network unencrypted and recommend `https://` (a TLS
+reverse proxy); continue only if they accept that. Handle other warnings as
+in Option A step 4, and verify as in A step 5 (skip `service status`, which
+checks the local service only).
 
 ## Option C: single client, stdio
 

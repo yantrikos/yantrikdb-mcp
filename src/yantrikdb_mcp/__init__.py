@@ -35,6 +35,7 @@ Remote cluster mode (set YANTRIKDB_SERVER_URL to use HTTP backend instead of emb
 Shared local server (one server per user, every client over HTTP):
   yantrikdb-mcp service install         start it at login on 127.0.0.1:8420
   yantrikdb-mcp connect claude --dry-run   register it with a client (see `connect -h`)
+  yantrikdb-mcp connect claude --url https://host/mcp --key-file PATH   a server elsewhere
 """
 
 
@@ -103,10 +104,12 @@ def build_parser(subcommands: bool = True) -> argparse.ArgumentParser:
 
     con = sub.add_parser(
         "connect", help="Register the shared server with MCP clients (user scope)",
-        description="Register http://127.0.0.1:<port>/mcp with each client at user scope, "
-                    "authenticating with the key in ~/.yantrikdb/api-key. Files are backed "
-                    "up before the first change and written atomically; a repeated run is "
-                    "a no-op. The key is never printed unless --show-key.")
+        description="Register the shared server with each client at user scope: by default "
+                    "http://127.0.0.1:<port>/mcp with the key in ~/.yantrikdb/api-key (what "
+                    "`service install` runs), or a server elsewhere with --url and "
+                    "--key-file. Files are backed up before the first change and written "
+                    "atomically; a repeated run is a no-op. The key is never printed unless "
+                    "--show-key.")
     con.add_argument("clients", nargs="+", choices=CLIENTS, metavar="CLIENT",
                      help="One or more of: " + ", ".join(CLIENTS))
     con.add_argument("--instructions", action="store_true",
@@ -117,7 +120,13 @@ def build_parser(subcommands: bool = True) -> argparse.ArgumentParser:
                      help="Remove our entries (and, with --instructions, the block)")
     con.add_argument("--show-key", action="store_true",
                      help="Print the API key instead of <redacted>")
-    con.add_argument("--port", type=int, default=DEFAULT_PORT)
+    con.add_argument("--port", type=int, default=None,
+                     help=f"Port of the local shared server (default: {DEFAULT_PORT})")
+    con.add_argument("--url", default=None,
+                     help="Full MCP endpoint of a server elsewhere, e.g. "
+                          "https://memory.example.com/mcp (not with --port)")
+    con.add_argument("--key-file", default=None, metavar="PATH",
+                     help="File holding the server's API key (default: ~/.yantrikdb/api-key)")
     con.add_argument("--agent", default=DEFAULT_PUPPY_AGENT,
                      help=f"code-puppy agent to bind the server to (default: {DEFAULT_PUPPY_AGENT})")
     return parser
@@ -170,10 +179,14 @@ def _run_subcommand(args) -> int:
             return service.uninstall(port=args.port, purge_key=args.purge_key)
         return service.status(args.port)
 
+    from pathlib import Path
+
     from . import connect
 
     opts = connect.Options(
-        port=args.port, instructions=args.instructions, dry_run=args.dry_run,
+        port=args.port, url=args.url,
+        key_file=Path(args.key_file).expanduser() if args.key_file else None,
+        instructions=args.instructions, dry_run=args.dry_run,
         remove=args.remove, show_key=args.show_key, agent=args.agent,
     )
     return connect.run(args.clients, opts)
