@@ -215,6 +215,29 @@ def test_key_is_single_memory_only(ctx, kw):
     assert _count(ctx) == before
 
 
+@pytest.mark.parametrize("field", ["key", "updates"])
+def test_a_batch_item_cannot_carry_key_or_updates(ctx, field):
+    # Batch items used to drop these silently: the write was reported as
+    # recorded, the fact was not named, and the old version stayed live.
+    old = _remember(ctx, "Some fact, first version.")["rid"]
+    value = "some/fact" if field == "key" else old
+    before = _count(ctx)
+    items = [{"text": "A plain fact."}, {"text": "Some fact, second version.", field: value}]
+    with pytest.raises(ToolError, match=rf"memories\[1\]\.{field} is not supported in a batch"):
+        _remember_impl(memories=items, namespace=NS, ctx=ctx)
+    assert _count(ctx) == before, "the valid first item was written before the refusal"
+    assert "error" in _head(ctx, "some/fact")
+
+
+def test_a_batch_without_key_or_updates_still_records(ctx):
+    before = _count(ctx)
+    out = json.loads(_remember_impl(
+        memories=[{"text": "First plain fact."}, {"text": "Second plain fact.", "key": None}],
+        namespace=NS, ctx=ctx))
+    assert out["count"] == 2, out
+    assert _count(ctx) == before + 2
+
+
 def test_a_disagreeing_metadata_key_is_refused(ctx):
     before = _count(ctx)
     with pytest.raises(ToolError, match="disagree"):
