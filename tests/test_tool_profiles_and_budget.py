@@ -121,7 +121,13 @@ FULL_TOOLS = CORE_TOOLS | {
 # the previous total sat 100 chars under the budget on the CI SDK, so any
 # addition needed a raise. Measured on the CI matrix, not locally: the CI
 # SDK renders the same schema ~4% larger than the local one.
-SCHEMA_BUDGET_CHARS = 51_000
+# 51_000 -> 51_700 (REVIEWED): `session` gains the working set — actions
+# "capsule" and "checkin" and their two params (`line`, `fields`). Measured
+# on py3.10 with mcp 1.30 and 2.x alike: 50,847 on main, 51,448 with the
+# change (+601; py3.13: 48,827 -> 49,404). The prose was cut to four lines
+# first; the rest is two `X | None` params. A new tool was the alternative
+# and costs more: the actions ride on the tool every client already loads.
+SCHEMA_BUDGET_CHARS = 51_700
 
 
 def _rpc(proc, method, params, mid):

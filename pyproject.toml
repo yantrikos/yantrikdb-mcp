@@ -180,5 +180,9 @@ Issues = "https://github.com/yantrikos/yantrikdb-mcp/issues"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+# The default working-set profile (session(action="capsule")).
+yantrikdb_mcp = ["profiles/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

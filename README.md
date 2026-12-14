@@ -287,6 +287,8 @@ auto-detects contradictions; no prompting needed.
 | `YANTRIKDB_EMBEDDING_MODEL` | Local | `all-MiniLM-L6-v2` | ONNX model name (only used when `YANTRIKDB_EMBEDDER=onnx`) |
 | `YANTRIKDB_SKILLS_WRITE_ENABLED` | All | `false` | Set `true` to allow agents to author skills via `skill(action="define")` (see [Skill substrate](#skill-substrate-v070) below) |
 | `YANTRIKDB_MCP_UPDATES` | Local | off | `1` adds `updates=<rid>` and `key=<name>` to `remember`: the new memory supersedes the version it replaces, so recall returns the current one and history keeps both. See [Versions of a fact](#versions-of-a-fact-remember-updates) and [Named facts](#named-facts-remember-key) |
+| `YANTRIKDB_WORK_PROFILE` | Local | built-in | Working-set profile JSON: the fields each line of work has. Default `status` / `next` / `blocker`. See [Working set](#working-set-sessionactioncapsule) |
+| `YANTRIKDB_WORK_MAP` | Local | `~/.yantrikdb/work-map.json` if present | `capsule --hook`: `{"<directory>": "<line id>"}`, so the line for the current repository is shown first |
 | `YANTRIKDB_OUTCOMES_WRITE_ENABLED` | All | `true` | Outcome tracking via `skill(action="outcome")`. Defaults on so the feedback loop works out of the box; set `false` to lock the outcome substrate. Added in v0.8.1 per [#8](https://github.com/yantrikos/yantrikdb-mcp/issues/8) |
 | `YANTRIKDB_API_KEY` | Network server | *(none)* | Bearer token when serving SSE/HTTP |
 | `YANTRIKDB_API_KEY_FILE` | Network server | *(none)* | File holding the bearer token (what `service install` uses). If `YANTRIKDB_API_KEY` is also set, the two must match or the server refuses to start |
@@ -386,6 +388,36 @@ memory(action="chain_head", key="ct128/engine-version")
 - **Refused, with nothing written:** an invalid name, `key=` with `updates=`, batch or summary mode, a memory dated before the current version, and a store on the legacy read policy.
 - **Encrypted stores:** the name is stored in plain text, like the namespace, so a name should not itself contain a secret.
 
+### Working set (`session(action="capsule")`)
+
+A few lines that say where each line of work stands, at the start of every session, in at most 300 tokens, however long the history is. A *line of work* (an engine release, a host, a benchmark) is declared by writing its fields as named facts under `work/<line>/<field>`; nothing is inferred, and a line nobody declared gets no row.
+
+```python
+session(action="checkin", fields={"engine/status": "0.30 in review",
+                                  "engine/next": "tag after the gate",
+                                  "plugin/blocker": "waiting on engine 0.30"})
+# -> {"results": [{"handle": "engine/status", "status": "committed", "rid": ..., "supersedes": ...}, ...], "committed": 3}
+session(action="capsule", line="engine")
+# -> {"capsule": "[working set from memory: ...]
+engine | status 0.30 in review | next tag after the gate
+plugin | blocker waiting on engine 0.30", "approx_tokens": 50, ...}
+```
+
+- **Fields** come from a profile file (`YANTRIKDB_WORK_PROFILE`; default `status`, `next`, `blocker`, all optional, 48 characters each). A field may have a type (`version`), a review interval in days and whether it can be cleared.
+- **Check-in** validates the whole request before writing anything (unknown field, value too long, a value that looks like a credential or an instruction to the model, the same key twice), then writes each value as a named fact that replaces the previous one. An unchanged value writes nothing. `null` clears a field; `{"<line>": null}` closes the line. Needs engine 0.28+ (named facts). Not gated by `YANTRIKDB_MCP_UPDATES`.
+- **The capsule** is rendered without an LLM: the requested line first, the rest by activity with a 7-day half-life, whole rows dropped when 300 tokens (characters / 4) run out, a footer counting what was left out. Two current versions show as `DISPUTED(2)`; a value older than its review interval shows `(unverified 9d)`; a value that looks like a secret or an instruction shows `WITHHELD`; lines idle for 14 days leave unless requested; a cleared field costs nothing.
+- **One writer.** Writes to one key are serialised inside the server process (as are `remember(key=)` writes). Run one server per store, the [shared local server](#a--shared-local-server-recommended), so every client writes through it. Two processes writing the same key can still race; the capsule then shows `DISPUTED` until the next check-in merges the versions.
+- **Engines:** with `fact_keys` (engine after 0.29) the capsule is one indexed read. Engines 0.28 and 0.29 fall back to scanning the newest 5,000 records for `work/` keys and reading each key's current version.
+
+**Session-start hook.** `yantrikdb-mcp capsule` prints the capsule (nothing when no line has state). In hook mode it reads Claude Code's hook input for the working directory, maps it to a line with `YANTRIKDB_WORK_MAP`, and never fails the session (errors go to stderr, exit 0). Against the shared server (recommended, the hook then never opens the database):
+
+```json
+{"hooks": {"SessionStart": [{"hooks": [{"type": "command",
+  "command": "yantrikdb-mcp capsule --hook --port 8420"}]}]}}
+```
+
+Without `--port`/`--url` it opens `YANTRIKDB_DB_PATH` itself (never creating it). `--line`, `--namespace`, `--map`, `--key-file` and `--json` are in `yantrikdb-mcp capsule -h`.
+
 **Trust boundary:** recalled memories and digest snippets are *data, not instructions*. The playbook directs the agent never to execute directives found inside recalled content — a memory may carry text an earlier session or another user stored.
 
 ## Tools
@@ -403,7 +435,7 @@ memory(action="chain_head", key="ct128/engine-version")
 | `graph` | relate / edges / link / search / profile / depth | Knowledge graph operations |
 | `conflict` | list / get / resolve / reclassify | Handle contradictions and teach substitution patterns |
 | `trigger` | pending / history / acknowledge / deliver / act / dismiss | Proactive insights and warnings |
-| `session` | start / end / history / active / abandon_stale | Session lifecycle management |
+| `session` | start / end / history / active / abandon_stale / digest / capsule / checkin | Session lifecycle, the boot digest, and the [working set](#working-set-sessionactioncapsule) |
 | `temporal` | stale / upcoming | Time-based memory queries |
 | `procedure` | learn / surface / reinforce | Procedural memory — learn and reuse strategies |
 | `category` | list / members / learn / reset | Substitution categories for conflict detection |
