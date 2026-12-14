@@ -634,17 +634,31 @@ def _remember_impl(
             return succession
         record_kwargs["metadata"]["supersedes"] = succession["stamp"]
     # Named fact (key=): the same succession, with the current version found
-    # by name instead of by rid. Every check runs before the write.
-    keyed_plan = None
+    # by name instead of by rid. Every check runs before the write. One
+    # writer per key in this process: reading the current version(s), the
+    # write and the links run under the lock session(action="checkin") uses.
     if key is not None:
-        keyed_plan = _plan_keyed(db, key, namespace, created_at_ts,
-                                 record_kwargs["metadata"], text=text,
-                                 keyed=bool(idempotency_key))
-        if isinstance(keyed_plan, str):
-            return keyed_plan
-        record_kwargs["metadata"]["fact_key"] = keyed_plan["key"]
-        if keyed_plan["stamp"] is not None:
-            record_kwargs["metadata"]["supersedes"] = keyed_plan["stamp"]
+        from .working_set import fact_key_lock
+
+        with fact_key_lock(namespace, key):
+            keyed_plan = _plan_keyed(db, key, namespace, created_at_ts,
+                                     record_kwargs["metadata"], text=text,
+                                     keyed=bool(idempotency_key))
+            if isinstance(keyed_plan, str):
+                return keyed_plan
+            record_kwargs["metadata"]["fact_key"] = keyed_plan["key"]
+            if keyed_plan["stamp"] is not None:
+                record_kwargs["metadata"]["supersedes"] = keyed_plan["stamp"]
+            return _record_and_link(db, text, record_kwargs, idempotency_key, claims,
+                                    keyed_plan=keyed_plan)
+    return _record_and_link(db, text, record_kwargs, idempotency_key, claims,
+                            succession=succession)
+
+
+def _record_and_link(db, text: str, record_kwargs: dict, idempotency_key, claims,
+                     succession=None, keyed_plan=None) -> str:
+    """Single-mode remember's write: record, then the succession or keyed
+    links, then stated claims."""
     try:
         rid = db.record(text, **record_kwargs)
     except Exception as e:
@@ -2232,6 +2246,8 @@ def session(
     max_conflicts: int = 5,
     max_triggers: int = 5,
     snippet_chars: int = 240,
+    line: str | None = None,
+    fields: dict | None = None,
     ctx: Context = None,
 ) -> str:
     """Session lifecycle — start, end, history, active check, stale cleanup,
@@ -2255,9 +2271,14 @@ def session(
                  poorly-answered queries) into the briefing — the active-learning
                  loop. Set scope to filter content aggregates to one namespace
                  for a per-tenant digest.
+    - "capsule": The working set: status/next/blocker per line of work, <=300
+                 tokens (line= shows that line first).
+    - "checkin": Update it in one call: fields={"<line>/<field>": "value"};
+                 null clears a field, {"<line>": null} closes the line.
 
     Args:
-        action: "start", "end", "capture", "history", "active", "abandon_stale", "digest".
+        action: "start", "end", "capture", "history", "active", "abandon_stale",
+            "digest", "capsule", "checkin".
         session_id: For end.
         namespace: Memory namespace.
         client_id: Client identifier.
@@ -2274,12 +2295,20 @@ def session(
         max_gaps: For digest — cap on gaps surfaced when include_gaps=True.
         max_decisions / max_conflicts / max_triggers: For digest — surface caps.
         snippet_chars: For digest — text-snippet length per item.
+        line / fields: For capsule / checkin.
     """
-    valid = ("start", "end", "capture", "history", "active", "abandon_stale", "digest")
+    valid = ("start", "end", "capture", "history", "active", "abandon_stale", "digest",
+             "capsule", "checkin")
     if action not in valid:
         raise ToolError(f"action must be one of {valid}")
 
     db = _get_db(ctx)
+
+    if action == "capsule":
+        return _capsule_impl(db, namespace, line)
+
+    if action == "checkin":
+        return _checkin_impl(db, namespace, fields)
 
     if action == "start":
         sid = db.session_start(namespace, client_id, metadata or {})
@@ -2379,6 +2408,108 @@ def session(
                 "engine predates these digest params; they were ignored"
             )
         return json.dumps(digest)
+
+
+def _capsule_impl(db, namespace: str, line: str | None) -> str:
+    """session(action="capsule"): render the working set, LLM-free."""
+    from . import working_set as ws
+
+    try:
+        profile = ws.load_profile()
+    except ws.WorkingSetError as e:
+        return _err(str(e))
+    try:
+        heads, read = ws.read_work_heads(db, namespace)
+    except ws.Unsupported as e:
+        return _err(str(e), required_engine="0.28.0")
+    text, info = ws.render(heads, profile, focus=line)
+    out = {"capsule": text, "namespace": namespace, **info, **read,
+           "profile": profile.source}
+    if not text:
+        names = "/".join(f.name for f in profile.fields)
+        out["note"] = ("No line of work has state yet. Declare one with "
+                       'session(action="checkin", fields={"<line>/status": "..."}) '
+                       f"(fields: {names}).")
+    return json.dumps(out)
+
+
+def _checkin_impl(db, namespace: str, fields) -> str:
+    """session(action="checkin"): write several work/<line>/<field> facts.
+
+    The whole request is validated before anything is written. Each item
+    then runs under a per-key lock: read the current head(s), skip an
+    unchanged value, write, supersede every head (a keyed write's usual
+    succession). On a failure the remaining items are left unattempted.
+    There is no compare-and-set against the head a caller was shown: within
+    one server process the lock makes this the single writer; a second
+    process writing the same keys can still race, and two heads then render
+    as DISPUTED until the next check-in merges them."""
+    from . import working_set as ws
+
+    try:
+        profile = ws.load_profile()
+        items = ws.validate_checkin(fields, profile)
+    except ws.WorkingSetError as e:
+        raise ToolError(f"{e}. Nothing was written.") from e
+    if not hasattr(db, "fact_key_heads"):
+        return _err("checkin needs named facts (embedded engine 0.28+). Nothing was written.",
+                    required_engine="0.28.0")
+    missing = [m for m in ("link", "get", "status_read_policy") if not hasattr(db, m)]
+    if missing:
+        return _err(f"checkin needs record links (missing: {', '.join(missing)}). "
+                    "Nothing was written.", required_engine="0.28.0")
+    if not db.status_read_policy():
+        return _err("checkin is refused on this store: it runs the legacy read policy, so a "
+                    "new value would not hide the old one. Nothing was written. Operator: "
+                    "check verify_chains(), then set_status_read_policy(True) on the engine.")
+    results, failed = [], False
+    for item in items:
+        res = {"handle": item.handle, "key": item.key}
+        if failed:
+            res["status"] = "unattempted"
+            results.append(res)
+            continue
+        try:
+            with ws.fact_key_lock(namespace, item.key):
+                res.update(_checkin_one(db, namespace, item))
+        except Exception as e:  # noqa: BLE001 - reported per item
+            res.update(status="failed", error=f"{type(e).__name__}: {e}")
+        failed = res["status"] == "failed"
+        results.append(res)
+    counts = {}
+    for r in results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    return json.dumps({"namespace": namespace, "results": results, **counts})
+
+
+def _checkin_one(db, namespace: str, item) -> dict:
+    from . import working_set as ws
+
+    heads = list(db.fact_key_heads(item.key, namespace))
+    if len(heads) == 1:
+        current, cleared = ws.head_value(db.get(heads[0]) or {})
+        if (item.value is None and cleared) or (
+                item.value is not None and not cleared and current == item.value):
+            return {"status": "unchanged", "rid": heads[0]}
+    if not heads and item.value is None:
+        return {"status": "unchanged", "note": "nothing to clear"}
+    text, metadata = ws.checkin_record(item)
+    plan = _plan_keyed(db, item.key, namespace, None, metadata, text=text)
+    if isinstance(plan, str):
+        return {"status": "failed", "error": json.loads(plan).get("error")}
+    metadata["fact_key"] = plan["key"]
+    if plan["stamp"] is not None:
+        metadata["supersedes"] = plan["stamp"]
+    rid = db.record(text, memory_type="semantic", importance=0.6, namespace=namespace,
+                    domain="work", source="user", metadata=metadata)
+    out = {"status": "committed", "rid": rid}
+    applied = _apply_keyed(db, rid, plan)
+    applied.pop("key", None)
+    applied.pop("replaced_preview", None)
+    out.update(applied)
+    if len(heads) > 1:
+        out["merged"] = len(heads)
+    return out
 
 
 # ── 11. temporal ──

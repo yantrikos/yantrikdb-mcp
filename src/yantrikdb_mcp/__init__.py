@@ -32,6 +32,14 @@ Remote cluster mode (set YANTRIKDB_SERVER_URL to use HTTP backend instead of emb
   YANTRIKDB_SERVER_URL       Comma-separated cluster node URLs (e.g. http://node1:7438,http://node2:7438)
   YANTRIKDB_TOKEN            Bearer token for the cluster database
 
+  YANTRIKDB_WORK_PROFILE     Working-set profile JSON (default: status / next / blocker)
+  YANTRIKDB_WORK_MAP         `capsule --hook`: {"<directory>": "<line id>"} (default:
+                             ~/.yantrikdb/work-map.json when it exists)
+
+Working set (session(action="capsule") / "checkin"):
+  yantrikdb-mcp capsule                 print it from the local store
+  yantrikdb-mcp capsule --hook --port 8420   SessionStart hook against the shared server
+
 Shared local server (one server per user, every client over HTTP):
   yantrikdb-mcp service install         start it at login on 127.0.0.1:8420
   yantrikdb-mcp connect claude --dry-run   register it with a client (see `connect -h`)
@@ -39,7 +47,7 @@ Shared local server (one server per user, every client over HTTP):
 """
 
 
-SUBCOMMANDS = ("service", "connect")
+SUBCOMMANDS = ("service", "connect", "capsule")
 _VALUE_OPTIONS = ("--transport", "--host", "--port")
 
 
@@ -80,7 +88,7 @@ def build_parser(subcommands: bool = True) -> argparse.ArgumentParser:
     if not subcommands:
         parser.set_defaults(command=None)
         return parser
-    sub = parser.add_subparsers(dest="command", metavar="{service,connect}")
+    sub = parser.add_subparsers(dest="command", metavar="{service,connect,capsule}")
 
     svc = sub.add_parser(
         "service", help="Install/remove/check the shared local server for this user",
@@ -129,6 +137,32 @@ def build_parser(subcommands: bool = True) -> argparse.ArgumentParser:
                      help="File holding the server's API key (default: ~/.yantrikdb/api-key)")
     con.add_argument("--agent", default=DEFAULT_PUPPY_AGENT,
                      help=f"code-puppy agent to bind the server to (default: {DEFAULT_PUPPY_AGENT})")
+
+    cap = sub.add_parser(
+        "capsule", help="Print the working set (for a session-start hook)",
+        description="Print the working set: the current status/next/blocker of each line of "
+                    "work (named facts work/<line>/<field>), at most 300 tokens, rendered "
+                    "without an LLM. Reads the local store (YANTRIKDB_DB_PATH, never created) "
+                    "or, with --url/--port, a running server. Prints nothing when no line "
+                    "has state.")
+    cap.add_argument("--namespace", default="default", help="Namespace (default: default)")
+    cap.add_argument("--line", default=None, help="Line of work to show first")
+    cap.add_argument("--map", default=None, metavar="PATH",
+                     help="Directory-to-line map JSON (default: $YANTRIKDB_WORK_MAP, else "
+                          "~/.yantrikdb/work-map.json if present)")
+    cap.add_argument("--hook", action="store_true",
+                     help="Claude Code hook mode: read the hook JSON on stdin for cwd; "
+                          "never fail (errors go to stderr, exit 0)")
+    cap.add_argument("--db", default=None, metavar="PATH",
+                     help="Database file (default: $YANTRIKDB_DB_PATH or ~/.yantrikdb/memory.db)")
+    cap.add_argument("--url", default=None,
+                     help="MCP endpoint of a running server, e.g. http://127.0.0.1:8420/mcp")
+    cap.add_argument("--port", type=int, default=None,
+                     help="Port of the local shared server (http://127.0.0.1:<port>/mcp)")
+    cap.add_argument("--key-file", default=None, metavar="PATH",
+                     help="API key file for --url/--port (default: $YANTRIKDB_API_KEY, else "
+                          "~/.yantrikdb/api-key if present)")
+    cap.add_argument("--json", action="store_true", help="Print the full JSON result")
     return parser
 
 
@@ -170,6 +204,11 @@ def main(argv=None):
 
 
 def _run_subcommand(args) -> int:
+    if args.command == "capsule":
+        from . import capsule_cli
+
+        return capsule_cli.run(args)
+
     if args.command == "service":
         from . import service
 

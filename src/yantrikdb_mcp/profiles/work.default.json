@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "budget_tokens": 300,
+  "half_life_days": 7,
+  "idle_days": 14,
+  "fields": [
+    {"name": "status",  "type": "text", "max_chars": 48, "review_days": 14, "clearable": true, "authority": ["user", "agent"]},
+    {"name": "next",    "type": "text", "max_chars": 48, "review_days": 7,  "clearable": true, "authority": ["user", "agent"]},
+    {"name": "blocker", "type": "text", "max_chars": 48, "review_days": 7,  "clearable": true, "authority": ["user", "agent"]}
+  ]
+}
