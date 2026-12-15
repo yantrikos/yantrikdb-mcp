@@ -143,6 +143,7 @@ def test_attach_never_fails_start(monkeypatch, db):
 
 def test_attach_uses_the_configured_model(monkeypatch, db):
     monkeypatch.setenv("YANTRIKDB_RERANK", "1")
+    monkeypatch.setenv("YANTRIKDB_RERANK_KEEP", "0")  # the full model alone (prescreen: test_rerank_prescreen)
     monkeypatch.setenv("YANTRIKDB_RERANK_MODEL", "someone/some-reranker")
     seen = {}
 
@@ -153,12 +154,14 @@ def test_attach_uses_the_configured_model(monkeypatch, db):
 
     monkeypatch.setattr(rr, "OnnxCrossEncoder", Stub)
     assert rr.attach_reranker(db) == "fake"
-    assert seen == {"repo": "someone/some-reranker", "onnx_file": None, "max_length": 256}
+    assert seen == {"repo": "someone/some-reranker", "onnx_file": None, "max_length": 128,
+                    "window_head": rr.WINDOW_HEAD}
     assert rr.reranker_attached(db)
 
 
 def test_attach_reads_the_onnx_file_and_token_cap(monkeypatch, db):
     monkeypatch.setenv("YANTRIKDB_RERANK", "1")
+    monkeypatch.setenv("YANTRIKDB_RERANK_KEEP", "0")
     monkeypatch.setenv("YANTRIKDB_RERANK_ONNX", "onnx/model.onnx")
     monkeypatch.setenv("YANTRIKDB_RERANK_MAX_TOKENS", "512")
     seen = {}
@@ -170,7 +173,23 @@ def test_attach_reads_the_onnx_file_and_token_cap(monkeypatch, db):
 
     monkeypatch.setattr(rr, "OnnxCrossEncoder", Stub)
     assert rr.attach_reranker(db) == "fake"
-    assert seen == {"onnx_file": "onnx/model.onnx", "max_length": 512}
+    assert seen == {"onnx_file": "onnx/model.onnx", "max_length": 512, "window_head": rr.WINDOW_HEAD}
+
+
+def test_attach_window_off_is_head_truncation(monkeypatch, db):
+    monkeypatch.setenv("YANTRIKDB_RERANK", "1")
+    monkeypatch.setenv("YANTRIKDB_RERANK_KEEP", "0")
+    monkeypatch.setenv("YANTRIKDB_RERANK_WINDOW", "off")
+    seen = {}
+
+    class Stub(Fake):
+        def __init__(self, repo, **kw):
+            super().__init__()
+            seen.update(kw)
+
+    monkeypatch.setattr(rr, "OnnxCrossEncoder", Stub)
+    assert rr.attach_reranker(db) == "fake"
+    assert seen == {"onnx_file": None, "max_length": 128}
 
 
 @pytest.mark.parametrize("bad", ["16", "1024", "lots"])
@@ -320,13 +339,13 @@ def _construct(monkeypatch, published, **kw):
     return enc, fetched, sessions, tok
 
 
-def test_default_is_the_int8_export_at_256_tokens(monkeypatch):
+def test_default_is_the_int8_export_at_128_tokens(monkeypatch):
     int8 = rr.default_onnx_file()
     enc, _, sessions, tok = _construct(monkeypatch, {int8, "tokenizer.json"})
     assert sessions == ["/models/" + int8]
-    assert tok.truncation == (256, "only_second")
+    assert tok.truncation == (128, "only_second")
     expected = "fp32" if int8 == rr.FULL_PRECISION else "int8"
-    assert enc.name == f"ce-model@{expected}-256"
+    assert enc.name == f"ce-model@{expected}-128"
 
 
 def test_a_repo_without_the_int8_export_falls_back_to_full_precision(monkeypatch):
