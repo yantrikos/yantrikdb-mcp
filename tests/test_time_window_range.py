@@ -99,9 +99,72 @@ def test_recall_rejects_empty_window(ctx):
         recall("anything", since="1h", until="2h", ctx=ctx)
 
 
-def test_recall_rejects_window_with_refine(ctx):
+def test_legacy_refinement_rejects_window_before_embedding():
+    class Legacy:
+        def embed(self, query):
+            pytest.fail("cannot issue an unbounded refinement")
+
+        def recall_refine(self, **kwargs):
+            pytest.fail("generic kwargs do not prove support for a window")
+
     with pytest.raises(ToolError, match="refine"):
-        recall("refined", refine_from="original", since="6h", ctx=ctx)
+        recall("refined", refine_from="original", since="6h", ctx=_Ctx(Legacy()))
+
+
+def test_window_with_refine_preserves_seen_ids_and_scope(ctx):
+    import inspect
+
+    db = ctx.request_context.lifespan_context["lazy"].db
+    if "time_window" not in inspect.signature(db.recall_refine).parameters:
+        with pytest.raises(ToolError, match="refine"):
+            recall("refined", refine_from="original", since="6h", ctx=ctx)
+        return
+
+    query = "July festival venue booking"
+    t = 1_780_000_000.0
+    old = db.record(query, namespace="trip", created_at=t)
+    target = db.record("Community hall booking", namespace="trip", created_at=t+1)
+    db.record(query, namespace="trip", created_at=t+2)
+    db.record(query, namespace="other", created_at=t)
+    out = json.loads(recall(
+        query, refine_from=query, refine_exclude=[old], top_k=1, namespace="trip",
+        since=str(t), until=str(t+1), ctx=ctx,
+    ))
+    assert [r["rid"] for r in out["results"]] == [target]
+    assert out["time_window"]["since"] < out["time_window"]["until"]
+
+
+def test_http_refine_filters_dates_and_exclusions_together(monkeypatch):
+    from yantrikdb_mcp.http_backend import HttpBackend
+
+    backend = HttpBackend(server_urls=["http://localhost:7438"], token="test")
+    sent = []
+
+    def post(path, body):
+        sent.append((path, body))
+        return {
+            "results": [
+                {"rid": "later", "score": 0.99, "created_at": 300},
+                {"rid": "seen", "score": 0.9, "created_at": 100},
+                {"rid": "eligible", "score": 0.45, "created_at": 200},
+                {"rid": "unknown", "score": 0.4},
+            ],
+            "confidence": 0.95,
+        }
+
+    monkeypatch.setattr(backend, "_post", post)
+    monkeypatch.setattr("yantrikdb_mcp.tools._maintenance_debt", lambda _: None)
+    out = json.loads(recall(
+        "venue", refine_from="festival", refine_exclude=["seen"], top_k=3,
+        since="100", until="200", namespace="trip", ctx=_Ctx(backend),
+    ))
+    assert out["count"] == 1
+    assert out["results"][0]["rid"] == "eligible"
+    assert out["confidence"] == 0.45
+    assert sent[0][0] == "/v1/recall"
+    assert sent[0][1]["time_window"] == [100.0, 200.0]
+    assert sent[0][1]["namespace"] == "trip"
+    assert sent[0][1]["top_k"] == 4
 
 
 def test_recall_window_survives_include_superseded_path(ctx):

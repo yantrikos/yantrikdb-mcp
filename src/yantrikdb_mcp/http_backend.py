@@ -492,7 +492,8 @@ class HttpBackend:
         )
 
     def recall_refine(self, *, original_query_embedding, refinement_text,
-                      original_rids, top_k, namespace=None, domain=None, source=None):
+                      original_rids, top_k, namespace=None, domain=None, source=None,
+                      time_window: tuple | None = None):
         # Degraded refine: no server endpoint yet, so this is a plain recall
         # — but the ONE thing refine promises its caller is "not the hits I
         # just rejected", and the old fallback returned exactly those. Over-
@@ -502,6 +503,7 @@ class HttpBackend:
         result = self.recall_with_response(
             query=refinement_text, top_k=top_k + len(excluded),
             namespace=namespace, domain=domain, source=source,
+            time_window=time_window,
         )
         if excluded and isinstance(result, dict):
             kept = [r for r in result.get("results", [])

@@ -1154,7 +1154,9 @@ def recall(
             "2026-08-01T14:30:00Z", "6h"/"7d" (ago), or unix seconds.
             Filters BEFORE ranking: top_k is chosen inside the window.
         until: Window end (same formats; default now). Alone = up to then.
-        refine_from: Original query text to refine from. query becomes the refinement.
+        refine_from: Original query text. The new query refines it. With since
+            or until, the date bounds apply to creation time. Older embedded
+            engines without this capability reject the combination.
         refine_exclude: Memory IDs to exclude when refining.
         skip_reinforce: Don't count the hits as accessed (for hooks, audits, evals).
     """
@@ -1176,10 +1178,18 @@ def recall(
                 f"until ({_iso_utc(ts_until)})"
             )
         if refine_from:
-            # recall_refine has no time-window path in the engine; advertising
-            # the combination and ignoring half of it would repeat the exact
-            # silent-drop failure this parameter exists to fix.
-            raise ToolError("since/until cannot be combined with refine_from — refine has no time-window support")
+            # Older engines reject the keyword. Generic **kwargs backends
+            # may silently ignore it, so require an explicit parameter.
+            from inspect import signature
+            try:
+                supports_window = "time_window" in signature(db.recall_refine).parameters
+            except (AttributeError, TypeError, ValueError):
+                supports_window = False
+            if not supports_window:
+                raise ToolError(
+                    "This backend cannot apply since/until with refine_from. "
+                    "Upgrade the engine or use a dated recall without refinement."
+                )
         time_window = (ts_since, ts_until)
 
     # Pre-v0.10 feedback calls used query="" with feedback_rid — that param
@@ -1220,6 +1230,7 @@ def recall(
             original_query_embedding=original_emb, refinement_text=query,
             original_rids=refine_exclude or [], top_k=top_k,
             namespace=namespace, domain=domain, source=source,
+            **({"time_window": time_window} if time_window is not None else {}),
         )
         items = [
             {"rid": r["rid"], "text": r["text"], "type": r["type"],
@@ -1232,9 +1243,14 @@ def recall(
             {"hint_type": h["hint_type"], "suggestion": h["suggestion"], "related_entities": h["related_entities"]}
             for h in response["hints"]
         ]
-        return json.dumps(_attach_conflict_delta(db, {
+        out = {
             "count": len(items), "results": items,
-            "confidence": round(response["confidence"], 4), "hints": hints}))
+            "confidence": round(response["confidence"], 4), "hints": hints,
+        }
+        if time_window is not None:
+            out["time_window"] = {"since": _iso_utc(time_window[0]),
+                                  "until": _iso_utc(time_window[1])}
+        return json.dumps(_attach_conflict_delta(db, out))
 
     # ORDER re-sorts the final top_k: "relevance" (default), "certainty",
     # "recency", or "first_mention" (ascending; "chronological" is an alias).
