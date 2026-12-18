@@ -19,6 +19,23 @@ import requests
 log = logging.getLogger("yantrikdb.mcp.http")
 
 
+def _recall_response(response: dict, items: list[dict]) -> dict:
+    """Keep server metadata only when local filtering left every row intact."""
+    changed = len(items) != len(response.get("results", []))
+    # HTTP has no local engine scorer. Use the existing best-score fallback
+    # when server confidence or hints describe a different result set.
+    confidence = (
+        max((r.get("score", 0.0) for r in items), default=0.0)
+        if changed or "confidence" not in response
+        else response["confidence"]
+    )
+    return {
+        "results": items,
+        "confidence": confidence,
+        "hints": [] if changed else response.get("hints", []),
+    }
+
+
 def _within(created_at, window: tuple) -> bool:
     """True when a row's created_at falls inside [since, until].
 
@@ -246,13 +263,7 @@ class HttpBackend:
                 "created_at": r.get("created_at", 0),
                 "why_retrieved": r.get("why_retrieved", []),
             })
-        return {
-            "results": items,
-            "confidence": result.get("confidence", 0.0) if "confidence" in result else (
-                max((r["score"] for r in items), default=0.0)
-            ),
-            "hints": result.get("hints", []),
-        }
+        return _recall_response(result, items)
 
     def recall(self, *, query: str, top_k: int = 10, memory_type=None,
                include_consolidated=False, expand_entities=True,
@@ -495,7 +506,7 @@ class HttpBackend:
         if excluded and isinstance(result, dict):
             kept = [r for r in result.get("results", [])
                     if r.get("rid") not in excluded]
-            result["results"] = kept[:top_k]
+            return _recall_response(result, kept[:top_k])
         return result
 
     def embed(self, text: str):
