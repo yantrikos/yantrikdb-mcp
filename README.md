@@ -359,7 +359,8 @@ remember(text="The deploy window is Thursday 09:00 UTC.", updates="<rid of the o
 # -> {"rid": "<new>", "supersedes": "<old>", "replaced_preview": "The deploy window is Tuesday ..."}
 ```
 
-- **Recall:** returns the new memory and stops returning the old one. `recall(include_superseded=True)` and `memory(action="history", rid=...)` still show every version, newest first.
+- **Current decisions.** Ordinary recall returns the replacement. Use `recall(include_superseded=True)` to search past versions as well. When the backend supplies them, `current_status` and `superseded_by` tell you which hits were replaced and give the next record ID. Use `memory(action="history", rid=...)` for the chain.
+- **Earlier decisions.** In embedded mode, `temporal(action="as_of", query="deploy window", as_of="2026-06-02")` returns wording from that time. A restored correction has an `as_of:` explanation in `why_retrieved`. The status and successor describe the record today. Ranking uses current embeddings, and forgotten records remain hidden.
 - **Stale rids:** any rid in the chain works. The server follows it to the current version and reports `resolved_from`.
 - **Use `correct` instead** when the old memory was *wrong*; `updates=` is for when the world *changed*.
 - **Refused, with nothing written:**

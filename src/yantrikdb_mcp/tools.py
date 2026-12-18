@@ -1090,6 +1090,27 @@ def _attach_item_claims(db, rids: list, item_claims: list) -> dict:
 # ── 2. recall ──
 
 
+def _decision_status(row: dict, *, history: bool = False) -> dict:
+    """Keep ordinary active hits compact. Older backends may omit status."""
+    fields = {}
+    status = row.get("current_status")
+    if status and (history or status != "active"):
+        fields["current_status"] = status
+    if row.get("superseded_by"):
+        fields["superseded_by"] = row["superseded_by"]
+    return fields
+
+
+def _historical_hit(row: dict) -> dict:
+    hit = {key: row.get(key) for key in ("rid", "text", "importance", "created_at")}
+    hit.update(_decision_status(row, history=True))
+    reasons = [why for why in row.get("why_retrieved") or []
+               if isinstance(why, str) and why.startswith("as_of:")]
+    if reasons:
+        hit["why_retrieved"] = reasons
+    return hit
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Recall", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def recall(
     query: str,
@@ -1144,7 +1165,8 @@ def recall(
         include_consolidated: Include merged memories.
         include_superseded: v0.10 — recall EXCLUDES superseded records by
             default (current-by-default). Set True only for history /
-            archaeology over a revision chain.
+            archaeology over a revision chain. When available, current_status
+            and superseded_by identify replaced records and their successors.
         expand_entities: Use knowledge graph boosting (default True).
         min_score_ratio: Drop hits scoring below this fraction of the TOP hit
             (0.8 = keep only near-as-good matches). Semantic search always
@@ -1236,7 +1258,7 @@ def recall(
             {"rid": r["rid"], "text": r["text"], "type": r["type"],
              "score": round(r["score"], 4),
              "importance": round(r["importance"], _FLOAT_ROUND_PLACES),
-             "created_at": r["created_at"]}
+             "created_at": r["created_at"], **_decision_status(r)}
             for r in response["results"]
         ]
         hints = [
@@ -1343,6 +1365,7 @@ def recall(
             "why_retrieved": r["why_retrieved"],
             "emotional_state": r.get("emotional_state"),
         }
+        item.update(_decision_status(r, history=include_superseded))
         # Named facts: a hit that is a version of a named fact carries its
         # key, so the caller can pass it straight back to remember(key=).
         hit_md = r.get("metadata")
@@ -2681,10 +2704,11 @@ def temporal(
             "count": len(rows or []),
             # Stated explicitly so the agent doesn't read an empty/short result
             # as "nothing was ever known about this".
-            "note": "only memories recorded at or before as_of are included",
+            "note": ("Only memories recorded at or before as_of are included. "
+                     "Text reflects that time. current_status and superseded_by describe "
+                     "the record today, when available."),
             "results": [
-                {"rid": m.get("rid"), "text": m.get("text"),
-                 "importance": m.get("importance"), "created_at": m.get("created_at")}
+                _historical_hit(m)
                 for m in (rows or []) if isinstance(m, dict)
             ],
         })

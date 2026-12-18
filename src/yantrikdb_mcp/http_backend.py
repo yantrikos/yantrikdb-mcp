@@ -262,6 +262,8 @@ class HttpBackend:
                 "importance": r.get("importance", 0.5),
                 "created_at": r.get("created_at", 0),
                 "why_retrieved": r.get("why_retrieved", []),
+                "current_status": r.get("current_status"),
+                "superseded_by": r.get("superseded_by"),
             })
         return _recall_response(result, items)
 
@@ -312,6 +314,7 @@ class HttpBackend:
                 "importance": r.get("importance", 0.5),
                 "created_at": r.get("created_at", 0),
                 "why_retrieved": r.get("why_retrieved", []),
+                "current_status": r.get("current_status"),
                 "superseded_by": r.get("superseded_by"),
                 "disputed_with": r.get("disputed_with", []),
             })

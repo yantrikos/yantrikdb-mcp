@@ -118,3 +118,58 @@ def test_as_of_end_to_end_excludes_later_writes(ctx):
     # misread as "nothing was ever known".
     assert "as_of" in out and "note" in out
     assert out["count"] == len(out["results"])
+
+
+def test_as_of_labels_replaced_plan_and_current_recall_hides_it(ctx):
+    from yantrikdb_mcp.tools import recall
+
+    db = ctx.request_context.lifespan_context["lazy"].db
+    old = db.record("Team dinner at museum", namespace="plans", created_at=1700000000.)
+    new = db.record("Team dinner cancelled", namespace="plans", created_at=1700000200.)
+    db.link(new, old, "supersedes")
+    args = dict(query="team dinner", namespace="plans", ctx=ctx)
+    ordinary = json.loads(recall(**args))["results"]
+    assert [r["rid"] for r in ordinary] == [new]
+    assert "current_status" not in ordinary[0]
+    history = json.loads(recall(include_superseded=True, **args))["results"]
+    indexed = {r["rid"]: r for r in history}
+    assert indexed[old]["current_status"] == "superseded"
+    assert indexed[old]["superseded_by"] == new
+    assert indexed[new]["current_status"] == "active"
+    rows = json.loads(temporal(action="as_of", as_of="1700000100", **args))["results"]
+    assert [r["rid"] for r in rows] == [old]
+    assert rows[0]["current_status"] == "superseded"
+    assert rows[0]["superseded_by"] == new
+
+
+def test_as_of_explains_restored_text_and_respects_forgetting(ctx):
+    db = ctx.request_context.lifespan_context["lazy"].db
+    rid = db.record("Demo room 42", namespace="demo", created_at=1700000000.)
+    db.correct(rid, "Typo", new_text="Demo room 24")
+    args = dict(action="as_of", query="demo room", as_of="1700000100",
+                namespace="demo", ctx=ctx)
+    row, = json.loads(temporal(**args))["results"]
+    assert row["text"] == "Demo room 42"
+    assert row["current_status"] == "active"
+    assert any(reason.startswith("as_of:") for reason in row["why_retrieved"])
+    db.forget(rid)
+    assert json.loads(temporal(**args))["results"] == []
+
+
+def test_history_preserves_http_status_and_leaves_missing_status_unknown(monkeypatch):
+    from yantrikdb_mcp.http_backend import HttpBackend
+    from yantrikdb_mcp.tools import recall
+
+    backend = HttpBackend(server_urls=["http://localhost:7438"], token="test")
+    rows = [{"rid": "old", "text": "meeting", "current_status": "superseded",
+             "superseded_by": "new", "score": 0.8},
+            {"rid": "legacy", "text": "meeting", "score": 0.8}]
+    monkeypatch.setattr(backend, "_post", lambda *args: {"results": rows})
+    monkeypatch.setattr("yantrikdb_mcp.tools._maintenance_debt", lambda _: None)
+    for history in (True, False):
+        result = json.loads(recall(query="meeting", include_superseded=history,
+                                   ctx=_Ctx(backend)))["results"]
+        assert result[0]["current_status"] == "superseded"
+        assert result[0]["superseded_by"] == "new"
+        assert "current_status" not in result[1]
+        assert "superseded_by" not in result[1]
