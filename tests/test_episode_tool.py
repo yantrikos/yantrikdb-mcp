@@ -61,6 +61,37 @@ def test_embedded_episode_respects_time_and_projection(encoding):
         db.close()
 
 
+def test_retried_transcript_positions_keep_distinct_episode_ids(encoding):
+    from yantrikdb import YantrikDB
+
+    db = YantrikDB.with_default(":memory:")
+    try:
+        ctx = SimpleNamespace(request_context=SimpleNamespace(
+            lifespan_context={"lazy": SimpleNamespace(db=db)},
+        ))
+
+        def store(position):
+            body = "Which exhibit?" if position == 0 else "I chose the river exhibit."
+            author = "Jo" if position == 0 else "Maya"
+            return json.loads(tools.remember(
+                text=f"{author}: {body}", namespace="team", memory_type="episodic",
+                metadata={"session_id": "art-72", "turn_index": position, "speaker": author},
+                created_at="2026-11-01T06:30:00Z", idempotency_key=f"import:art-72:{position}",
+                ctx=ctx,
+            ))["rid"]
+
+        first = [store(0), store(1)]
+        assert store(1) == first[1]
+        third = store(2)
+        assert third not in first
+        assert db.stats()["active_memories"] == 3
+        result = recall(db, episode_day="2026-11-01", episode_timezone="America/Chicago")
+        assert first[0] in {row["rid"] for row in result["results"]}
+        assert any(row["rid"] in (first[1], third) for row in result["results"])
+    finally:
+        db.close()
+
+
 def test_exact_episode_timestamp_round_trips_fractional_hit(encoding):
     from yantrikdb import YantrikDB
 

@@ -23,6 +23,23 @@ Example MCP arguments
 }
 ```
 
+### Retrying a conversation import
+
+For embedded MCP, use one stable `idempotency_key` per original position when calling `remember` individually. Keep that key, the writer, namespace, absolute timestamp and payload unchanged on retry. An example for the second turn follows.
+
+```json
+{
+  "text": "Maya: I chose the river exhibit.",
+  "memory_type": "episodic",
+  "namespace": "team",
+  "created_at": "2026-11-01T06:30:00Z",
+  "metadata": {"session_id": "art-72", "speaker": "Maya", "turn_index": 1},
+  "idempotency_key": "import:art-72:1"
+}
+```
+
+If a retry starts halfway through a transcript, keep the original positions. Repeating the same words at a different position needs a different key. A keyed batch of `memories` derives keys from offsets inside the batch, so only retry that batch with the same order and boundaries. For a Python importer the experimental `yantrikdb.episode.record_session` helper handles overlapping chunks. Use one import method consistently, since it generates its own key format. Existing unkeyed writes remain separate.
+
 ### Finding a conversation by local day
 
 Use `episode_day` for the day the conversation was recorded. For example, to retrieve replies from November 1 in Chicago, including both occurrences of 1:30 a.m. when daylight saving ends, pass
