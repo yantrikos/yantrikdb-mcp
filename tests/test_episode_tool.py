@@ -394,3 +394,38 @@ def test_keep_tokens_rejects_unsupported_engines(encoding, monkeypatch):
     monkeypatch.setattr(yantrikdb.episode, "recall_episode", lambda *args, **kwargs: [])
     with pytest.raises(ToolError, match="episode_keep_tokens"):
         recall(object(), episode_tokens=272, episode_keep_tokens=240)
+
+
+@pytest.mark.parametrize("settings,base,limit", [
+    ({}, 240, 304),
+    ({"episode_tokens": 80}, 80, 80),
+    ({"episode_keep_tokens": 80, "episode_tokens": 125}, 80, 125),
+])
+def test_adaptive_http_preserves_prefix_and_echoes_actual_limits(encoding, monkeypatch, settings, base, limit):
+    db = HttpBackend(["http://unused.invalid"], "")
+    calls = []
+
+    def post(path, body):
+        calls.append((path, body))
+        rows = [dict(row(i), text=f"Rin: Exhibit plan {i} " + "x" * 20, created_at=1000.)
+                for i in range(16)]
+        return {"episode_version": 1, "results": rows}
+
+    monkeypatch.setattr(db, "_post", post)
+    opts = dict(query="Which exhibit did Rin book?", since="999", until="1001", top_k=12)
+    before = recall(db, episode_tokens=base, **opts)
+    out = recall(db, episode="adaptive", **settings, **opts)
+    assert out["episode_keep_tokens"] == base and out["episode_tokens"] == limit
+    assert out["results"][:before["count"]] == before["results"]
+    assert out["count"] <= 8 and sum(len(r["text"]) for r in out["results"]) <= limit
+    if limit > base:
+        assert out["count"] > before["count"]
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
+def test_adaptive_requires_matching_engine(encoding, monkeypatch):
+    import yantrikdb.episode
+
+    monkeypatch.setattr(yantrikdb.episode, "recall_episode", lambda *args, **kwargs: [])
+    with pytest.raises(ToolError, match="newer"):
+        recall(object(), episode="adaptive")

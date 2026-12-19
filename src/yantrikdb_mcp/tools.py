@@ -1219,14 +1219,16 @@ def recall(
         episode: English turns in one explicit namespace. paired uses adjacent
             replies, session also searches two session times, speaker uses those
             times without borrowing terms. Max 8. extended adds up to four turns
-            to session (top_k=12, up to 512 extra text tokens). No reinforcement or entity expansion.
+            to session (top_k=12, up to 512 extra text tokens). adaptive keeps a
+            240-token session prefix and fills open slots with strong matches up to
+            304 tokens. Max 8. No reinforcement or entity expansion.
             For an exact creation time, set since and until to the same created_at_unix
             string. A bare since or until date means midnight UTC.
         episode_day: YYYY-MM-DD, today, yesterday, N days ago, last Monday, or auto.
             Auto uses explicit English chat dates, otherwise searches all days. Excludes since/until.
         episode_timezone: IANA timezone for episode_day, e.g. America/Chicago. Default UTC.
         episode_tokens: Optional total episode text budget. Skips turns that do not fit.
-        episode_keep_tokens: Pack this smaller cap first, then append skipped turns up to episode_tokens.
+        episode_keep_tokens: Pack this smaller cap first, then add turns up to episode_tokens.
         skip_reinforce: Don't count the hits as accessed (for hooks, audits, evals).
     """
     db = _get_db(ctx)
@@ -1288,6 +1290,11 @@ def recall(
             raise ToolError("episode cannot combine with history, refinement, order or score cutoff")
         if top_k < 1:
             raise ToolError("episode needs a positive top_k")
+        if episode == "adaptive":
+            if episode_tokens is None:
+                episode_tokens = 304
+            if episode_keep_tokens is None:
+                episode_keep_tokens = min(240, episode_tokens)
         from .episodes import episode_hits
 
         hits = episode_hits(db, episode, query, namespace, memory_type, domain, source,

@@ -12,6 +12,7 @@ Use one explicit namespace and trusted metadata on each record. Store the author
 | session | Also probe up to two session timestamps for immediate neighbors. |
 | speaker | Use the same timestamp probes and score turns on their own words and author. |
 | extended | Keep the session results and append up to four more turns from the same candidates. |
+| adaptive | Keep a smaller session response and use open slots for strong matches. Up to eight turns. |
 
 Example MCP arguments
 
@@ -25,6 +26,25 @@ Example MCP arguments
   "episode_tokens": 240
 }
 ```
+
+### Adaptive text budget
+
+Use this mode when you want a compact response with room for additional evidence.
+
+```json
+{
+  "query": "Which venues did Maya consider for the exhibit?",
+  "namespace": "team",
+  "episode": "adaptive",
+  "top_k": 8
+}
+```
+
+The default first pass packs the ordinary session selection at 240 text tokens. If fewer than eight turns fit, adaptive recall looks through the existing candidate pool for missing topic matches. It considers eligible messages scoring at least 80% of the strongest eligible conversation score, including visible turns when setting that threshold. It appends whole turns in descending score order up to 304 total text tokens. A candidate can come from outside the original eight. The threshold measures relative ranking strength. It cannot estimate the probability that a message answers the question. This mode makes the same searches as session mode.
+
+Set `episode_tokens` for a different ceiling. The starting limit is the smaller of 240 and that ceiling. To set both explicitly, pass `episode_keep_tokens` and `episode_tokens`. The response echoes the effective limits. When the two limits are equal, strong matches can still fill space left over from skipped turns. The first pass stays in front, so a low `top_k` may hide additions. The prefix guarantee assumes the same candidates, order, tokenizer and result limit. If you want to revisit only messages from the original eight, use session mode with both limits.
+
+Adaptive mode needs a local Python engine supporting `recall_episode(..., adaptive=True)`, including for HTTP backends. It uses the same namespace, time and other filters as session mode.
 
 ### More evidence across conversations
 
@@ -124,11 +144,11 @@ If a 240-token response looks incomplete, repeat the same episode request with `
 
 The selector packs the ordinary 240-token result first. It then revisits skipped messages in their original order, using the remaining space up to 272 text tokens in total. This prevents an earlier long message from replacing a later short one as the limit grows. If no skipped message fits, the response stays the same. The original mode and `top_k` still limit the number of results. Use `extended` with a higher `top_k` if all eight slots are already occupied.
 
-This works in all four episode modes and requires a local Python engine that supports `keep_text_tokens`, including for HTTP backends. It uses the same searches as the chosen mode. Both limits must be positive integers and `episode_keep_tokens` cannot exceed `episode_tokens`. The response echoes both values. The smaller cap describes an ordinary single-pass selection from the current candidates. No earlier request is cached. Changed data, a different order, a smaller `top_k` or chaining successive two-pass calls can change which messages appear.
+This two-pass rule applies to paired, speaker, session and extended modes and requires a local Python engine that supports `keep_text_tokens`, including for HTTP backends. It uses the same searches as the chosen mode. Both limits must be positive integers and `episode_keep_tokens` cannot exceed `episode_tokens`. The response echoes both values. The smaller cap describes an ordinary single-pass selection from the current candidates. No earlier request is cached. Changed data, a different order, a smaller `top_k` or chaining successive two-pass calls can change which messages appear.
 
 ### Candidate scope
 
-The candidate pool is limited to 40 hits per search. The selector keeps the first three positions and uses the text budget of the first eight, then MCP returns at most min(top_k, 8) in the three original modes. Extended mode allows min(top_k, 12). It preserves IDs and timestamps for verification. It omits pool-level confidence and hints, which do not describe this selection. Pairing uses consecutive positions by different authors, restricted to a single session. With the mixed-store engine update, notes without a speaker label keep their original slots. They cannot supply conversational context. If all flexible slots are notes, the engine skips the timestamp probes. Earlier episode builds fall back to engine order for the whole pool when one speaker label is missing. Use this for English conversations.
+The candidate pool is limited to 40 hits per search. The selector keeps the first three positions and uses the text budget of the first eight, then MCP returns at most min(top_k, 8) in paired, speaker, session and adaptive modes. Extended mode allows min(top_k, 12). It preserves IDs and timestamps for verification. It omits pool-level confidence and hints, which do not describe this selection. Pairing uses consecutive positions by different authors, restricted to a single session. With the mixed-store engine update, notes without a speaker label keep their original slots. They cannot supply conversational context. If all flexible slots are notes, the engine skips the timestamp probes. Earlier episode builds fall back to engine order for the whole pool when one speaker label is missing. Use this for English conversations.
 
 Episode calls always disable entity expansion and reinforcement. They support memory_type, domain, source and creation-time filters. History, consolidated memories, order, refinement and score cutoffs are incompatible. For literal user and assistant author labels, a first-person question is assumed to refer to the user.
 
