@@ -36,7 +36,7 @@ class _HttpEpisodes:
         return rows
 
 
-def episode_hits(db, mode, query, namespace, memory_type, domain, source, time_window):
+def episode_hits(db, mode, query, namespace, memory_type, domain, source, time_window, token_limit):
     if mode not in ("paired", "session", "speaker"):
         raise ToolError("episode must be paired, session or speaker")
     if not namespace or not namespace.strip():
@@ -51,6 +51,7 @@ def episode_hits(db, mode, query, namespace, memory_type, domain, source, time_w
             backend, query, namespace=namespace, time_window=time_window, memory_type=memory_type,
             domain=domain, source=source, use_context=mode != "speaker",
             search_session_times=mode != "paired",
+            **({"max_text_tokens": token_limit} if token_limit is not None else {}),
             count_tokens=lambda text: len(encoding.encode_ordinary(text)),
         )
     except ImportError as exc:

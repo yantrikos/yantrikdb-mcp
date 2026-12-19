@@ -20,6 +20,7 @@ def recall(db, **overrides):
 
 
 @pytest.mark.parametrize("invalid", [
+    {"episode": None, "episode_tokens": 50}, {"episode_tokens": 0},
     {"namespace": None}, {"episode": "auto"}, {"include_superseded": True},
     {"refine_from": "original"}, {"include_consolidated": True}, {"order": "recency"},
     {"min_score_ratio": .9}, {"top_k": 0}, {"since": "nan"},
@@ -52,6 +53,8 @@ def test_embedded_episode_respects_time_and_projection(encoding):
         assert out["results"][0]["created_at_unix"] == 1000
         assert "hidden" not in json.dumps(out)
         assert "confidence" not in out
+        limited = recall(db, since="999", until="1001", episode_tokens=4)
+        assert limited["results"] == [] and limited["episode_tokens"] == 4
     finally:
         db.close()
 

@@ -1158,6 +1158,7 @@ def recall(
     skip_reinforce: bool = False,
     ctx: Context = None,
     episode: str | None = None,
+    episode_tokens: int | None = None,
 ) -> str:
     """Search memories by semantic similarity, or refine low-confidence results.
 
@@ -1211,6 +1212,7 @@ def recall(
         episode: English turns in one explicit namespace. paired uses adjacent
             replies, session also searches two session times, speaker uses those
             times without borrowing terms. Max 8. No reinforcement or entity expansion.
+        episode_tokens: Optional total episode text budget. Skips turns that do not fit.
         skip_reinforce: Don't count the hits as accessed (for hooks, audits, evals).
     """
     db = _get_db(ctx)
@@ -1249,6 +1251,8 @@ def recall(
             "'irrelevant') in v0.10 — recall is now read-only.)"
         )
 
+    if episode_tokens is not None and (episode is None or type(episode_tokens) is not int or episode_tokens < 1):
+        raise ToolError("episode_tokens requires an episode mode and a positive integer")
     if episode is not None:
         if (refine_from is not None or refine_exclude is not None or include_consolidated
                 or include_superseded or order is not None or min_score_ratio is not None):
@@ -1257,7 +1261,8 @@ def recall(
             raise ToolError("episode needs a positive top_k")
         from .episodes import episode_hits
 
-        hits = episode_hits(db, episode, query, namespace, memory_type, domain, source, time_window)
+        hits = episode_hits(db, episode, query, namespace, memory_type, domain, source,
+                            time_window, episode_tokens)
         items = []
         for row in hits[:min(top_k, 8)]:
             item = {k: row[k] for k in ("rid", "text", "type", "current_status")}
@@ -1270,6 +1275,8 @@ def recall(
                         item[key] = meta[key]
             items.append(item)
         out = {"episode": episode, "count": len(items), "results": items}
+        if episode_tokens is not None:
+            out["episode_tokens"] = episode_tokens
         if time_window is not None:
             out["time_window"] = {"since": _iso_utc(time_window[0]), "until": _iso_utc(time_window[1])}
         return json.dumps(out)
