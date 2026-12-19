@@ -375,11 +375,31 @@ remember(text="The deploy window is Thursday 09:00 UTC.", updates="<rid of the o
 
 For embedded stores, install `yantrikdb-mcp[onnx]` and start the server with `YANTRIKDB_STATE_LANE=on`. The first start can download the public MS MARCO TinyBERT L2 model from Hugging Face. Scoring runs locally. The setting is independent of evidence reranking and of the switch for writing named facts.
 
-A matching `recall` response begins with `current_state`, up to three entries with `key`, `value`, `as_of` (UTC creation time), and `rid`. Prefer these current values over older journal entries in `results`. The evidence list and count stay unchanged. To verify a particular value, use `memory(action="chain_head", key=...)`.
+A matching `recall` response begins with `current_state`, up to three entries with `key`, `value`, `as_of` (UTC creation time), and `rid`. A head older than 30 days also carries `"stale": true`. This warning measures age from `as_of`, which can be backdated. Verify older values before relying on them. A recent write can still be inaccurate. The evidence list and count stay unchanged. To verify a particular value, use `memory(action="chain_head", key=...)`.
 
-The search uses the requested namespace (otherwise `default`). It reads the first 512 indexed keys, ranks by query term overlap with the name and value, breaking ties with evidence rank and recency, then scores up to eight pairs. A match needs a cross-encoder logit of at least 2. A key beyond this limit can be missed. The block skips ambiguous heads, cleared fields, and predecessors exposed by a forgotten successor. It is omitted for explicit time windows, superseded-history searches, refinements, unsupported backends, unavailable models and queries with no accepted match.
+The search uses the requested namespace (otherwise `default`). It reads the first 512 indexed keys and can miss keys beyond this limit.
 
-Run `python benchmarks/current_state.py` for a synthetic 10,000-record comparison with known answers, unrelated questions and near misses.
+The query must share a term with the key after limited English normalization. A small set of explicit qualifiers (such as password, port or staging) must also occur in the key. The cross-encoder still decides relevance. Other fields can still be confused. Numeric sequences must match in order, so `vm520` and `vm-520` agree and `vm541` stays separate. This conservative filter can miss paraphrases, questions with additional numbers and queries in other languages.
+
+Eligible keys rank by term overlap with the name and value, breaking ties with evidence rank and recency. The model scores up to eight pairs. A match needs a cross-encoder logit of at least 2. The block skips ambiguous heads, cleared fields, and predecessors exposed by a forgotten successor. It is omitted for explicit time windows, superseded-history searches, refinements, unsupported backends, unavailable models and queries with no accepted match.
+
+Run `python benchmarks/current_state.py` for a 12-key paraphrase and missing-field check followed by a synthetic 10,000-record comparison with known answers, unrelated questions and near misses.
+
+### Inspecting similar named facts
+
+Use the Python helper with an already open embedded engine. It reads one namespace in one indexed snapshot. It returns key names only and never writes or merges records.
+
+```python
+from yantrikdb_mcp.key_audit import duplicate_key_report
+
+report = duplicate_key_report(db, namespace="default")
+for group in report["possible_duplicates"]:
+    print(group)
+if report["truncated"]:
+    print("Only the first 1,000 keys were checked.")
+```
+
+The report groups names with the same words and ordered numbers, ignoring punctuation, word order and the modifiers `current` and `latest`. For example, `atlas/latest-release` and `release/atlas` appear together. Review each group manually. Similar names can describe distinct facts. If truncated, use `prefix=` to inspect a smaller range. Different prefixes can hide matches across those ranges. Treat key names as potentially sensitive.
 
 ### Named facts (`remember(key=)`)
 

@@ -46,16 +46,62 @@ NEAR = [
 ]
 
 
+# Aligned with CASES. Check a second phrasing and a missing attribute
+# for each subject before adding distractors. These are development probes.
+PARAPHRASES = [
+    "Who is responsible for Atlas?",
+    "Which port should a client use for the staging database?",
+    "What day does the team meet each week?",
+    "Which release is deployed on Mercury?",
+    "Who covers support this week?",
+    "What hosts the documentation site?",
+    "Where is Delta running?",
+    "What currency do we bill in?",
+    "Which wireless network should I use at the office?",
+    "What's the backup schedule?",
+    "How long does an API request wait before timing out?",
+    "How is project Orchid going?",
+]
+MISSING_FIELDS = [
+    "What is the Atlas owner's phone number?",
+    "What is the staging database username?",
+    "Where is the weekly team meeting held?",
+    "When did the Mercury release go live?",
+    "Who is on call for sales?",
+    "What does docs hosting cost?",
+    "Which region does Echo run in?",
+    "What day do we run billing?",
+    "What is the office WiFi password?",
+    "How big are the backup files?",
+    "What is the API key?",
+    "What is the budget of project Orchid?",
+]
+
+
+def wording_check(db):
+    """Exercise the state scorer alone, with no tips from the evidence lane."""
+    correct = 0
+    false_blocks = []
+    for (key, _, _), question, missing in zip(CASES, PARAPHRASES, MISSING_FIELDS, strict=True):
+        rows = state_lane.current_state(db, question, None, [])
+        correct += any(row["key"] == key for row in rows)
+        if state_lane.current_state(db, missing, None, []):
+            false_blocks.append(missing)
+    print("paraphrase target", correct, "/", len(CASES))
+    print("missing field", len(false_blocks), "/", len(CASES), false_blocks)
+
+
 def run(db, repeats):
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context={"lazy": SimpleNamespace(db=db)}))
     for key, value, _ in CASES:
         db.record(value, metadata={"fact_key": key})
+    assert state_lane.encoder() is not None
+    wording_check(db)
     for i in range(len(CASES), 128):
         db.record(f"Worker {i} processes shipments for zone {i % 20}.", metadata={"fact_key": f"worker/{i}"})
     for i in range(128, 10000):
         db.record(f"Journal {i}. Warehouse sample {i * 73} was received by truck {i % 57}.")
     assert len(db.fact_keys(limit=512)["keys"]) == 128
-    assert state_lane.encoder() is not None
     queries = [q for _, _, q in CASES] + UNRELATED + NEAR
     times = {False: [], True: []}
     answers = {}

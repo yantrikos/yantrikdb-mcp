@@ -6,7 +6,7 @@ import logging
 import math
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from heapq import nlargest
 
@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 MAX_KEYS = 512
 MAX_PAIRS = 8
 MIN_LOGIT = 2.0
+STALE_AFTER = timedelta(days=30)
 
 
 def enabled() -> bool:
@@ -36,16 +37,67 @@ def encoder() -> OnnxCrossEncoder | None:
         return None
 
 
+# Only key names establish the subject. A value can mention a different
+# machine or field, even verbatim, without being a fact about it.
+_WORD = re.compile(r"[^\W\d_]+|\d+")
+_FILLER = {
+    "a", "an", "the", "my", "our", "is", "are", "was", "were", "do", "does", "did",
+    "what", "which", "who", "when", "where", "how", "of", "for", "to", "in", "at",
+    "on", "by", "now", "current", "currently", "latest", "please", "tell", "me",
+}
+# A qualifier can veto a candidate, never admit one. Keep infrastructure
+# identifiers and sensitive fields literal even if the value mentions them.
+_EXPLICIT = {
+    "password", "passphrase", "username", "token", "secret", "key", "credential",
+    "port", "address", "hostname", "url", "endpoint", "phone", "email",
+    "production", "staging", "development", "test", "budget", "cost", "price",
+}
+_VARIANTS = {
+    "prod": "production", "dev": "development", "docs": "documentation",
+    "owns": "owner", "ownership": "owner", "owned": "owner",
+    "hosted": "hosting", "version": "release",
+}
+
+
+def _subject(text: str) -> tuple[set[str], list[str]]:
+    terms = set()
+    numbers = []
+    for word in _WORD.findall(text.casefold()):
+        if word.isdecimal():
+            numbers.append(word)
+        elif word not in _FILLER:
+            if word.endswith("s") and word[:-1] in _EXPLICIT:
+                word = word[:-1]
+            terms.add(_VARIANTS.get(word, word))
+    return terms, numbers
+
+
+def _matches(subject: tuple[set[str], list[str]], key: str) -> bool:
+    terms, numbers = subject
+    name, ids = _subject(key)
+    # Require IDs in order, including repeated numbers. A value mentioning
+    # the requested ID cannot qualify a different machine.
+    if numbers != ids or not terms or not name:
+        return False
+    if (terms & _EXPLICIT) - name:
+        return False
+    # Require a key anchor, but leave paraphrases to the cross-encoder.
+    # Compare simple plurals without rewriting proper names ending in s.
+    anchors = terms - _EXPLICIT or terms
+    return bool(anchors & name) or any(t.endswith("s") and t[:-1] in name for t in anchors)
+
+
 def _candidates(db, query, namespace, hits):
-    # Evidence can nominate a paraphrase, but even a key with no ordinary
-    # recall hit competes on both its name and value. Never infer intent.
+    # Evidence rank breaks ties between eligible keys. A high-scoring
+    # journal entry cannot nominate a different subject.
     ranks = {hit["rid"]: -i for i, hit in enumerate(hits)}
     terms = set(re.findall(r"[^\W_]+", query.casefold()))
+    subject = _subject(query)
     page = db.fact_keys("", namespace=namespace, limit=MAX_KEYS)
     for entry in page["keys"]:
         # Concurrent writers can leave multiple live heads. Do not
         # manufacture a single answer until a subsequent write merges them.
-        if len(entry["heads"]) != 1:
+        if len(entry["heads"]) != 1 or not _matches(subject, entry["key"]):
             continue
         head = entry["heads"][0]
         value, cleared = head_value(head)
@@ -76,6 +128,7 @@ def current_state(db, query, namespace, hits, *, memory_type=None, domain=None, 
         valid = ((score, pair) for score, pair in zip(scores, pairs, strict=True)
                  if math.isfinite(score) and score >= MIN_LOGIT)
         ranked = sorted(valid, key=lambda row: row[0], reverse=True)
+        cutoff = datetime.now(timezone.utc) - STALE_AFTER
         block = []
         for _, (_, key, head, value, _) in ranked:
             # A replacement or forget can land during inference. Check both
@@ -95,8 +148,11 @@ def current_state(db, query, namespace, hits, *, memory_type=None, domain=None, 
             if head_value(rec) != (value, False) or list(db.fact_key_heads(key, ns)) != [rid]:
                 continue
             when = datetime.fromtimestamp(rec["created_at"], timezone.utc)
-            block.append({"key": key, "value": value, "as_of": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                          "rid": rid})
+            row = {"key": key, "value": value, "as_of": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "rid": rid}
+            if when < cutoff:
+                row["stale"] = True
+            block.append(row)
             if len(block) == 3:
                 break
         return block
