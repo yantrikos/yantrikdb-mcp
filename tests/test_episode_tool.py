@@ -66,7 +66,8 @@ def row(i):
                 metadata=dict(speaker="Rin", session_id="log", turn_index=i))
 
 
-def test_http_episode_uses_only_the_candidate_route(encoding, monkeypatch):
+@pytest.mark.parametrize("with_note", [False, True])
+def test_http_episode_uses_only_the_candidate_route(encoding, monkeypatch, with_note):
     db = HttpBackend(["http://unused.invalid"], "")
     calls = []
 
@@ -78,6 +79,8 @@ def test_http_episode_uses_only_the_candidate_route(encoding, monkeypatch):
         rows = []
         if len(calls) == 1:
             rows = [row(i) for i in range(40)]
+            if with_note:
+                rows[7]["metadata"] = {}
             rows[0].update(text="Rin: Which exhibit?", metadata=dict(
                 speaker="Rin", session_id="trip", turn_index=0))
         elif len(calls) == 2:
@@ -89,6 +92,9 @@ def test_http_episode_uses_only_the_candidate_route(encoding, monkeypatch):
     out = recall(db, since="999", until="2001", domain="art", source="user", memory_type="episodic")
     assert [c["time_window"] for c in calls] == [(999., 2001.), (1000., 1000.), (2000., 2000.)]
     assert out["count"] == 8
+    if with_note:
+        assert out["results"][7]["rid"] == "7"
+        assert "speaker" not in out["results"][7]
     assert any(item["text"] == "Maya: Hall C." for item in out["results"])
     assert "hidden" not in json.dumps(out)
 
