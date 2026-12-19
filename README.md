@@ -704,6 +704,19 @@ Same memory substrate, different entry points:
 - [yantrikdb-hermes-plugin](https://github.com/yantrikos/yantrikdb-hermes-plugin) — memory provider for NousResearch/hermes-agent, sharing the same skill substrate.
 - [yantrik-memory](https://github.com/yantrikos/yantrik-memory) — framework-agnostic memory layer with traits and bond evolution.
 - [openclaw-memory-yantrikdb](https://github.com/yantrikos/openclaw-memory-yantrikdb) — OpenClaw memory-slot plugin backed by YantrikDB, published on ClawHub.
+- [chronicler](https://github.com/yantrikos/chronicler) — self-hosted AI roleplay client with memory that survives long campaigns.
+- [tier](https://github.com/yantrikos/tier) — adapts tool presentation to model size.
+
+Other MCP servers and tools from the same author:
+
+- [brainstorm-mcp](https://github.com/spranab/brainstorm-mcp) — multi-round AI brainstorming debates between multiple models, as an MCP server.
+- [saga-mcp](https://github.com/spranab/saga-mcp) — Jira-like project tracker MCP server for AI agents.
+- [truenas-mcp](https://github.com/spranab/truenas-mcp) — MCP server for TrueNAS SCALE.
+- [swarmcode](https://github.com/spranab/swarmcode) — real-time cross-machine communication between Claude Code instances.
+- [mcpier](https://github.com/spranab/mcpier) — self-hosted MCP control plane.
+- [contextcache](https://github.com/spranab/contextcache) — compiles tool-schema KV cache to disk, reused across sessions.
+- [icantmarket-mcp](https://github.com/spranab/icantmarket-mcp) — marketing for people who can't market.
+- [discord-mcp](https://github.com/spranab/discord-mcp) — run a Discord server from an AI assistant.
 
 ## License
 

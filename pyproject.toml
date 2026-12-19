@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "yantrikdb-mcp"
 version = "0.34.1"
-description = "YantrikDB — Cognitive memory for AI agents. Persistent semantic recall, knowledge graph, contradiction detection, and procedural learning. Ships as embeddable engine, network database, or MCP server."
+description = "Persistent cognitive memory for AI agents — drop-in MCP server for Claude Code, Cursor, and Windsurf with temporal decay, contradiction detection, a knowledge graph, and autonomous consolidation, backed by the YantrikDB Rust engine."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
