@@ -79,10 +79,14 @@ def test_http_episode_uses_only_the_candidate_route(encoding, monkeypatch, with_
         rows = []
         if len(calls) == 1:
             rows = [row(i) for i in range(40)]
-            if with_note:
-                rows[7]["metadata"] = {}
             rows[0].update(text="Rin: Which exhibit?", metadata=dict(
                 speaker="Rin", session_id="trip", turn_index=0))
+            if with_note:
+                # A dated note with a session position has no speaker, so it
+                # must stay visible without consuming either timestamp search.
+                rows[7]["metadata"] = {}
+                rows[1].update(created_at=1500., metadata=dict(session_id="notes", turn_index=0))
+                rows[0], rows[1] = rows[1], rows[0]
         elif len(calls) == 2:
             rows = [dict(row(40), text="Maya: Hall C.", created_at=1000., metadata=dict(
                 speaker="Maya", session_id="trip", turn_index=1, hidden="omit"))]
@@ -93,6 +97,7 @@ def test_http_episode_uses_only_the_candidate_route(encoding, monkeypatch, with_
     assert [c["time_window"] for c in calls] == [(999., 2001.), (1000., 1000.), (2000., 2000.)]
     assert out["count"] == 8
     if with_note:
+        assert out["results"][0]["rid"] == "1"
         assert out["results"][7]["rid"] == "7"
         assert "speaker" not in out["results"][7]
     assert any(item["text"] == "Maya: Hall C." for item in out["results"])
