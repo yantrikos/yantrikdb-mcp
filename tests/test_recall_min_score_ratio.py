@@ -2,7 +2,7 @@
 
 Semantic search always returns top_k, even when one hit is relevant and the
 rest are noise the agent then has to judge (and pay tokens for). A RELATIVE
-cutoff — keep hits scoring at least X of the top hit — is the right shape,
+cutoff — keep hits scoring at least X of the top unboosted hit — is the right shape,
 because absolute score thresholds don't transfer across queries.
 
 Implemented client-side deliberately; see the comment in tools.recall() and
@@ -24,6 +24,54 @@ class _Ctx:
         self.request_context = type(
             "R", (), {"lifespan_context": {"lazy": type("L", (), {"db": db})()}}
         )()
+
+
+class _ScoredDB:
+    def __init__(self, scores):
+        self.rows = [
+            {
+                "rid": str(i), "text": "deploy", "type": "semantic",
+                "importance": 0.5, "score": score,
+                "why_retrieved": ["fts", "selective_and_match"] if raised else ["fts"],
+            }
+            for i, (score, raised) in enumerate(scores)
+        ]
+
+    def recall(self, **kwargs):
+        return self.rows
+
+    def recall_with_response(self, **kwargs):
+        return {"results": self.rows, "confidence": 0.9, "hints": []}
+
+
+@pytest.mark.parametrize("include_superseded", [False, True])
+@pytest.mark.parametrize(("scores", "expected"), [
+    # A raised score cannot set the floor. All hits still face the 0.5 * 0.8 cut.
+    ([(0.9, True), (0.4, False), (0.5, False), (0.39, False), (0.3, True)], [0, 1, 2]),
+    ([(0.9, True), (0.3, True)], [0, 1]),
+    ([(0.3, False), (0.5, False), (0.4, False)], [1, 2]),
+    ([(-0.2, False), (-0.3, False)], [0, 1]),
+    ([], []),
+])
+def test_ratio_uses_best_unboosted_score(scores, expected, include_superseded):
+    out = json.loads(recall(
+        query="deploy", ctx=_Ctx(_ScoredDB(scores)), min_score_ratio=0.8,
+        include_superseded=include_superseded,
+    ))
+    assert [r["rid"] for r in out["results"]] == [str(i) for i in expected]
+    assert out["count"] == len(expected)
+    if len(expected) < len(scores):
+        assert out["filtered_by_min_score_ratio"] == len(scores) - len(expected)
+    else:
+        assert "filtered_by_min_score_ratio" not in out
+
+
+def test_ratio_matches_only_the_exact_tag():
+    db = _ScoredDB([(0.9, False), (0.5, False)])
+    db.rows[0]["why_retrieved"] = ["selective_and_match_disabled"]
+    db.rows[1]["why_retrieved"] = None
+    out = json.loads(recall(query="deploy", ctx=_Ctx(db), min_score_ratio=1.0))
+    assert [r["rid"] for r in out["results"]] == ["0"]
 
 
 @pytest.fixture(scope="module")

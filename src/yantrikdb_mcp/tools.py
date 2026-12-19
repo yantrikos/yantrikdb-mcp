@@ -1146,10 +1146,10 @@ def recall(
             default (current-by-default). Set True only for history /
             archaeology over a revision chain.
         expand_entities: Use knowledge graph boosting (default True).
-        min_score_ratio: Drop hits scoring below this fraction of the TOP hit
-            (0.8 = keep only near-as-good matches). Semantic search always
-            returns top_k, even when one result is relevant and the rest are
-            noise; this trims the tail instead of making you judge it.
+        min_score_ratio: Drop hits below this fraction of the best unboosted
+            score (0.8 keeps hits scoring at least 80% of it). Hits tagged
+            selective_and_match can pass the cutoff but never set it.
+            If every hit has that tag, keep them all.
         since: Only memories from this instant on — "2026-08-01",
             "2026-08-01T14:30:00Z", "6h"/"7d" (ago), or unix seconds.
             Filters BEFORE ranking: top_k is chosen inside the window.
@@ -1309,11 +1309,21 @@ def recall(
         if not 0.0 < min_score_ratio <= 1.0:
             raise ToolError("min_score_ratio must be > 0 and <= 1 (e.g. 0.8)")
         rows_in = response.get("results") or []
-        top = max((r.get("score", 0.0) for r in rows_in), default=0.0)
-        if top > 0:
-            kept = [r for r in rows_in if r.get("score", 0.0) >= min_score_ratio * top]
-            filtered_by_ratio = len(rows_in) - len(kept)
-            response["results"] = kept
+        # Match the binding: selective AND boosts can exceed the normal
+        # score range. Only unchanged scores provide a baseline for the cut.
+        top = max(
+            (
+                r["score"] for r in rows_in
+                if "selective_and_match" not in (r.get("why_retrieved") or ())
+            ),
+            default=None,
+        )
+        if top is not None:
+            floor = min_score_ratio * top
+            kept = [r for r in rows_in if r["score"] >= floor]
+            if kept:  # A negative baseline can otherwise drop every hit.
+                filtered_by_ratio = len(rows_in) - len(kept)
+                response["results"] = kept
 
     items = []
     for r in response["results"]:
