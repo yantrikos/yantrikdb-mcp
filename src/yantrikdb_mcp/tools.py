@@ -179,11 +179,15 @@ def _parse_timestamp(
     return checked(dt.timestamp())
 
 
-def _parse_window(since: str | None, until: str | None) -> tuple[float, float]:
+def _parse_window(
+    since: str | None, until: str | None, *, allow_exact: bool = False,
+) -> tuple[float, float]:
     """Resolve both endpoints at one instant, even when the clock advances."""
     now = time.time()
     start = _parse_timestamp(since, field="since", now=now) if since is not None else 0.0
     end = _parse_timestamp(until, field="until", now=now) if until is not None else now
+    if allow_exact and since is not None and until is not None and start == end:
+        return start, end
     if start >= end:
         raise ToolError(
             f"empty time window: since ({_iso_utc(start)}) is not before "
@@ -1212,6 +1216,8 @@ def recall(
         episode: English turns in one explicit namespace. paired uses adjacent
             replies, session also searches two session times, speaker uses those
             times without borrowing terms. Max 8. No reinforcement or entity expansion.
+            For an exact creation time, set since and until to the same created_at_unix
+            string. A bare date means midnight UTC. Use a range for the day.
         episode_tokens: Optional total episode text budget. Skips turns that do not fit.
         skip_reinforce: Don't count the hits as accessed (for hooks, audits, evals).
     """
@@ -1225,7 +1231,7 @@ def recall(
     # worst of the three behaviors (honored > rejected > swallowed).
     time_window: tuple[float, float] | None = None
     if since is not None or until is not None:
-        ts_since, ts_until = _parse_window(since, until)
+        ts_since, ts_until = _parse_window(since, until, allow_exact=episode is not None)
         if refine_from:
             # Older engines reject the keyword. Generic **kwargs backends
             # may silently ignore it, so require an explicit parameter.
@@ -1279,6 +1285,8 @@ def recall(
             out["episode_tokens"] = episode_tokens
         if time_window is not None:
             out["time_window"] = {"since": _iso_utc(time_window[0]), "until": _iso_utc(time_window[1])}
+            if time_window[0] == time_window[1]:
+                out["time_window"]["exact_unix"] = time_window[0]
         return json.dumps(out)
 
     # skip_reinforce: refused where it can't be honoured, never ignored. A

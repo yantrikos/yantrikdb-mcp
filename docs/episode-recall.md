@@ -23,6 +23,12 @@ Example MCP arguments
 }
 ```
 
+### Revisiting a known time
+
+In episode mode, pass the same explicit value for `since` and `until` to search a single creation instant. For example, use `"since": "1767225600.125", "until": "1767225600.125"`. Copy the full `created_at_unix` from an earlier result. The formatted `created_at` omits fractions of a second. The response echoes the precise instant in `time_window.exact_unix`, including when nothing matches.
+
+An instant works best for transcripts stored with a shared session timestamp. It may include other sessions recorded at the same time. If each message has its own timestamp, use an interval to include neighboring turns. Both bounds are inclusive. A bare date denotes midnight UTC. Use explicit offsets for local times and account for clock changes. The filter applies to when a message was recorded, which can differ from the event it describes. Regular recall and temporal range still require increasing bounds.
+
 The optional positive integer episode_tokens limits the sum of text tokens in the response, using cl100k_base. Messages that do not fit are skipped in selection order. Shorter, later turns can still fit. Metadata, JSON syntax and prompt wrappers are outside the limit. The reply echoes the requested cap. It can contain zero messages when none fits. This option requires an engine build supporting max_text_tokens.
 
 The candidate pool is limited to 40 hits per search. The selector keeps the first three positions and uses the text budget of the first eight, then MCP returns at most min(top_k, 8). It preserves IDs and timestamps for verification. It omits pool-level confidence and hints, which do not describe this selection. Pairing uses consecutive positions by different authors, restricted to a single session. With the mixed-store engine update, notes without a speaker label keep their original slots. They cannot supply conversational context. If all flexible slots are notes, the engine skips the timestamp probes. Earlier episode builds fall back to engine order for the whole pool when one speaker label is missing. Use this for English conversations.

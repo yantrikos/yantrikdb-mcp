@@ -59,6 +59,43 @@ def test_embedded_episode_respects_time_and_projection(encoding):
         db.close()
 
 
+def test_exact_episode_timestamp_round_trips_fractional_hit(encoding):
+    from yantrikdb import YantrikDB
+
+    db = YantrikDB.with_default(":memory:")
+    try:
+        for stamp in (1000., 1000.125, 1000.25):
+            db.record(f"Maya: I booked the exhibit at {stamp}.", namespace="team",
+                      created_at=stamp, metadata={"speaker": "Maya"})
+        first = recall(db, since="999", until="1001")
+        stamp = next(r["created_at_unix"] for r in first["results"] if r["created_at_unix"] == 1000.125)
+        out = recall(db, since=str(stamp), until=str(stamp))
+        assert [r["created_at_unix"] for r in out["results"]] == [stamp]
+        assert out["time_window"]["exact_unix"] == stamp
+    finally:
+        db.close()
+
+
+def test_exact_http_timestamp_uses_one_search(encoding, monkeypatch):
+    db = HttpBackend(["http://unused.invalid"], "")
+    calls = []
+
+    def post(path, body):
+        calls.append(body["time_window"])
+        return {"episode_version": 1, "results": [dict(row(i), created_at=1000.125) for i in range(40)]}
+
+    monkeypatch.setattr(db, "_post", post)
+    out = recall(db, since="1970-01-01T00:16:40.125Z", until="1000.125")
+    assert calls == [(1000.125, 1000.125)]
+    assert out["time_window"]["exact_unix"] == 1000.125
+
+
+@pytest.mark.parametrize("mode,start,end", [(None, "1000", "1000"), ("session", "1001", "1000")])
+def test_reject_reversed_or_non_episode_empty_window(mode, start, end):
+    with pytest.raises(ToolError, match="empty time window"):
+        recall(object(), episode=mode, since=start, until=end)
+
+
 def row(i):
     return dict(rid=str(i), text="Rin: Miscellaneous inventory shelf count", memory_type="episodic",
                 namespace="team", source="user", domain="art", current_status="active",
