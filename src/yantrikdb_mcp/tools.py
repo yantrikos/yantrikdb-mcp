@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import state_lane
 from ._compat import Context, ToolAnnotations, ToolError
 from .reranker import reranker_attached
 from .server import mcp
@@ -1386,6 +1387,14 @@ def recall(
     rerank_block = _rerank_block(response, has_reranker, bool(rerank_kw))
     if rerank_block:
         out["rerank"] = rerank_block
+    # An explicit history/window request must never get today's answer
+    # outside its scope. Refine has already returned above.
+    if state_lane.enabled() and time_window is None and not include_superseded:
+        state = state_lane.current_state(
+            db, query, namespace, items, memory_type=memory_type, domain=domain, source=source,
+        )
+        if state:
+            out = {"current_state": state, **out}
     return json.dumps(_attach_conflict_delta(db, out))
 
 

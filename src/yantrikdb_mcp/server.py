@@ -197,6 +197,10 @@ class _LazyDB:
         self._db = load_engine(db_path, model_name=model_name)
         # Opt-in (YANTRIKDB_RERANK=on): never fails start; see reranker.py.
         attach_reranker(self._db)
+        from . import state_lane
+
+        if state_lane.enabled() and hasattr(self._db, "fact_keys"):
+            state_lane.encoder()
         log.info("YantrikDB ready (total init: %.1fs)", time.time() - t0)
 
     @property

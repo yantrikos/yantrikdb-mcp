@@ -159,7 +159,7 @@ dependencies = [
 # Auto-detected when an existing 384-dim DB is opened.
 onnx = [
     "onnxruntime>=1.17.0",
-    "tokenizers>=0.15.0",
+    "tokenizers>=0.15.0,<1",  # OnnxCrossEncoder uses the pre-1.0 truncation API
     "huggingface-hub>=0.20.0",
     "numpy>=1.24.0",
 ]
