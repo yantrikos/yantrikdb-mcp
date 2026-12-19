@@ -1,6 +1,8 @@
 """Exercise the opt-in MCP recall modes without network or model downloads."""
 
 import json
+import math
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -94,6 +96,59 @@ def test_exact_http_timestamp_uses_one_search(encoding, monkeypatch):
 def test_reject_reversed_or_non_episode_empty_window(mode, start, end):
     with pytest.raises(ToolError, match="empty time window"):
         recall(object(), episode=mode, since=start, until=end)
+
+
+def stamp(text):
+    return datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp()
+
+
+@pytest.mark.parametrize("day,zone,lower,upper", [
+    ("2026-03-08", "America/Chicago", "2026-03-08T06:00:00", "2026-03-09T05:00:00"),
+    ("2026-11-01", "America/Chicago", "2026-11-01T05:00:00", "2026-11-02T06:00:00"),
+    ("2024-02-29", None, "2024-02-29T00:00:00", "2024-03-01T00:00:00"),
+    ("2026-01-01", "Asia/Kathmandu", "2025-12-31T18:15:00", "2026-01-01T18:15:00"),
+])
+def test_local_day_http_bounds(encoding, monkeypatch, day, zone, lower, upper):
+    db = HttpBackend(["http://unused.invalid"], "")
+    requests = []
+
+    def post(path, body):
+        requests.append(body)
+        return {"episode_version": 1, "results": [dict(row(0), created_at=stamp(lower))]}
+
+    monkeypatch.setattr(db, "_post", post)
+    out = recall(db, episode_day=day, episode_timezone=zone)
+    assert len(requests) == 1
+    assert requests[0]["time_window"] == (stamp(lower), math.nextafter(stamp(upper), -math.inf))
+    assert out["time_window"] == {"since": lower + "Z", "until_exclusive": upper + "Z",
+                                  "day": day, "timezone": zone or "UTC"}
+
+
+def test_embedded_day_excludes_next_midnight(encoding):
+    from yantrikdb import YantrikDB
+
+    db = YantrikDB.with_default(":memory:")
+    try:
+        lo, hi = stamp("2026-11-01T05:00:00"), stamp("2026-11-02T06:00:00")
+        for t in (lo - 1, lo, lo + 86400, hi - 0.001, hi):
+            db.record(f"Maya exhibit {t}", namespace="team", created_at=t)
+        result = recall(db, episode_day="2026-11-01", episode_timezone="America/Chicago")
+        assert sorted(h["created_at_unix"] for h in result["results"]) == [lo, lo + 86400, hi - 0.001]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"episode": None}, {"since": "1d"}, {"until": "2026-03-09"},
+    {"episode_day": None, "episode_timezone": "UTC"}, {"episode_day": "2026-02-29"},
+    {"episode_day": "2026-3-8"}, {"episode_day": "2026-03-08T00:00"},
+    {"episode_timezone": ""}, {"episode_timezone": "Invalid/Zone"},
+    {"episode_day": "2011-12-30", "episode_timezone": "Pacific/Apia"},
+    {"episode_day": "9999-12-31"},
+])
+def test_invalid_day_never_dispatches(overrides):
+    with pytest.raises(ToolError, match="episode_day|episode_timezone"):
+        recall(object(), **{"episode_day": "2026-03-08", **overrides})
 
 
 def row(i):

@@ -4,6 +4,35 @@ from ._compat import ToolError
 from .http_backend import HttpBackend
 
 
+def day_window(day: str, zone_name: str) -> tuple[float, float]:
+    """Convert a local date to the engine's inclusive creation-time bounds."""
+    import math
+    import re
+    from datetime import date, datetime, time, timedelta, timezone
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    if not isinstance(day, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+        raise ToolError("episode_day must be YYYY-MM-DD")
+    try:
+        zone = timezone.utc if zone_name == "UTC" else ZoneInfo(zone_name)
+    except (TypeError, ValueError, ZoneInfoNotFoundError, OSError) as exc:
+        raise ToolError("episode_timezone must be an available IANA timezone such as America/Chicago") from exc
+    try:
+        local = date.fromisoformat(day)
+        # Adjacent local midnights can be 23 or 25 hours apart. Use the
+        # earlier occurrence if a midnight repeats.
+        start = datetime.combine(local, time.min, zone).timestamp()
+        stop = datetime.combine(local + timedelta(days=1), time.min, zone).timestamp()
+        if start >= stop or datetime.fromtimestamp(start, zone).date() != local:
+            raise ValueError("skipped day")
+        # Check both response endpoints before dispatch, including year boundaries.
+        datetime.fromtimestamp(start, timezone.utc)
+        datetime.fromtimestamp(stop, timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ToolError("episode_day must be a valid, representable day in episode_timezone") from exc
+    return start, math.nextafter(stop, -math.inf)
+
+
 class _HttpEpisodes:
     def __init__(self, backend):
         self.backend = backend

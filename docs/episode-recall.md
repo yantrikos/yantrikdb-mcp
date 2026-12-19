@@ -23,6 +23,25 @@ Example MCP arguments
 }
 ```
 
+### Finding a conversation by local day
+
+Use `episode_day` for the day the conversation was recorded. For example, to retrieve replies from November 1 in Chicago, including both occurrences of 1:30 a.m. when daylight saving ends, pass
+
+```json
+{
+  "query": "Where did Maya book the exhibit?",
+  "namespace": "team",
+  "episode": "session",
+  "episode_day": "2026-11-01",
+  "episode_timezone": "America/Chicago",
+  "top_k": 8
+}
+```
+
+The date must use YYYY-MM-DD. The optional timezone is an IANA name and defaults to UTC. The episode extra includes the tzdata package for systems without a timezone database. Each boundary uses the local offset in effect at that midnight. The response reports `time_window.day`, `timezone`, the inclusive UTC `since` and the exclusive UTC `until_exclusive`. For this example the interval starts at 05:00 UTC and ends the following day at 06:00 UTC. An invalid date, skipped day or unknown timezone produces an error before recall.
+
+Use this filter only with an episode mode. Omit `since` and `until` when using it. The search stays within the requested day even when it finds no match. If the event was discussed on another day, use the conversation date or search without a date filter.
+
 ### Revisiting a known time
 
 In episode mode, pass the same explicit value for `since` and `until` to search a single creation instant. For example, use `"since": "1767225600.125", "until": "1767225600.125"`. Copy the full `created_at_unix` from an earlier result. The formatted `created_at` omits fractions of a second. The response echoes the precise instant in `time_window.exact_unix`, including when nothing matches.

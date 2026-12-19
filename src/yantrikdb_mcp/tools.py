@@ -1163,6 +1163,8 @@ def recall(
     ctx: Context = None,
     episode: str | None = None,
     episode_tokens: int | None = None,
+    episode_day: str | None = None,
+    episode_timezone: str | None = None,
 ) -> str:
     """Search memories by semantic similarity, or refine low-confidence results.
 
@@ -1217,7 +1219,10 @@ def recall(
             replies, session also searches two session times, speaker uses those
             times without borrowing terms. Max 8. No reinforcement or entity expansion.
             For an exact creation time, set since and until to the same created_at_unix
-            string. A bare date means midnight UTC. Use a range for the day.
+            string. A bare since or until date means midnight UTC.
+        episode_day: Search one creation day (YYYY-MM-DD) in episode mode.
+            Use this only when the conversation date is known. Excludes since/until.
+        episode_timezone: IANA timezone for episode_day, e.g. America/Chicago. Default UTC.
         episode_tokens: Optional total episode text budget. Skips turns that do not fit.
         skip_reinforce: Don't count the hits as accessed (for hooks, audits, evals).
     """
@@ -1230,7 +1235,16 @@ def recall(
     # since/until to the old schema was SILENTLY DROPPED by validation, the
     # worst of the three behaviors (honored > rejected > swallowed).
     time_window: tuple[float, float] | None = None
-    if since is not None or until is not None:
+    if episode_day is not None:
+        if episode is None or since is not None or until is not None:
+            raise ToolError("episode_day requires an episode mode and cannot combine with since or until")
+        from .episodes import day_window
+
+        zone = "UTC" if episode_timezone is None else episode_timezone
+        time_window = day_window(episode_day, zone)
+    elif episode_timezone is not None:
+        raise ToolError("episode_timezone requires episode_day")
+    elif since is not None or until is not None:
         ts_since, ts_until = _parse_window(since, until, allow_exact=episode is not None)
         if refine_from:
             # Older engines reject the keyword. Generic **kwargs backends
@@ -1283,7 +1297,14 @@ def recall(
         out = {"episode": episode, "count": len(items), "results": items}
         if episode_tokens is not None:
             out["episode_tokens"] = episode_tokens
-        if time_window is not None:
+        if episode_day is not None and time_window is not None:
+            import math
+
+            out["time_window"] = {
+                "day": episode_day, "timezone": zone, "since": _iso_utc(time_window[0]),
+                "until_exclusive": _iso_utc(math.nextafter(time_window[1], math.inf)),
+            }
+        elif time_window is not None:
             out["time_window"] = {"since": _iso_utc(time_window[0]), "until": _iso_utc(time_window[1])}
             if time_window[0] == time_window[1]:
                 out["time_window"]["exact_unix"] = time_window[0]
