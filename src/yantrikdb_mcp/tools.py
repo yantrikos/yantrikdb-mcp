@@ -1157,6 +1157,7 @@ def recall(
     refine_exclude: list[str] | None = None,
     skip_reinforce: bool = False,
     ctx: Context = None,
+    episode: str | None = None,
 ) -> str:
     """Search memories by semantic similarity, or refine low-confidence results.
 
@@ -1207,6 +1208,9 @@ def recall(
             or until, the date bounds apply to creation time. Older embedded
             engines without this capability reject the combination.
         refine_exclude: Memory IDs to exclude when refining.
+        episode: English turns in one explicit namespace. paired uses adjacent
+            replies, session also searches two session times, speaker uses those
+            times without borrowing terms. Max 8. No reinforcement or entity expansion.
         skip_reinforce: Don't count the hits as accessed (for hooks, audits, evals).
     """
     db = _get_db(ctx)
@@ -1244,6 +1248,31 @@ def recall(
             "memory(action='feedback', rid=..., feedback='relevant'|"
             "'irrelevant') in v0.10 — recall is now read-only.)"
         )
+
+    if episode is not None:
+        if (refine_from is not None or refine_exclude is not None or include_consolidated
+                or include_superseded or order is not None or min_score_ratio is not None):
+            raise ToolError("episode cannot combine with history, refinement, order or score cutoff")
+        if top_k < 1:
+            raise ToolError("episode needs a positive top_k")
+        from .episodes import episode_hits
+
+        hits = episode_hits(db, episode, query, namespace, memory_type, domain, source, time_window)
+        items = []
+        for row in hits[:min(top_k, 8)]:
+            item = {k: row[k] for k in ("rid", "text", "type", "current_status")}
+            item["created_at"] = _iso_utc(row["created_at"])
+            item["created_at_unix"] = row["created_at"]
+            meta = row.get("metadata")
+            if isinstance(meta, dict):
+                for key in ("speaker", "session_id", "turn_index"):
+                    if isinstance(meta.get(key), str) or (key == "turn_index" and type(meta.get(key)) is int):
+                        item[key] = meta[key]
+            items.append(item)
+        out = {"episode": episode, "count": len(items), "results": items}
+        if time_window is not None:
+            out["time_window"] = {"since": _iso_utc(time_window[0]), "until": _iso_utc(time_window[1])}
+        return json.dumps(out)
 
     # skip_reinforce: refused where it can't be honoured, never ignored. A
     # caller that asked not to touch access counts and got them bumped

@@ -1,0 +1,29 @@
+# Episode recall through MCP
+
+Use the optional episode parameter on the existing recall tool to look for a reply whose topic may only be clear from another turn. Leave it unset for ordinary recall. The feature requires the experimental YantrikDB Python package containing `yantrikdb.episode.recall_episode` on the MCP host, including when using a remote server. The MCP `episode` extra supplies nltk and tiktoken. Make the cl100k_base encoding available locally before running offline. The tokenizer may download its dictionary on first use.
+
+Use one explicit namespace and trusted metadata on each record. Store the author as speaker, a conversation key as session_id and the original zero-based integer position as turn_index. Preserve gaps from removed turns. The Python session_records helper prepares this format for record_batch. When importing a transcript with a single known timestamp, use it as created_at on every turn. Preserve distinct timestamps when known.
+
+| episode value | Behavior |
+| --- | --- |
+| paired | One search. Use adjacent turns and first-person cues. |
+| session | Also probe up to two session timestamps for immediate neighbors. |
+| speaker | Use the same timestamp probes and score turns on their own words and author. |
+
+Example MCP arguments
+
+```json
+{
+  "query": "Where did Maya book the exhibit?",
+  "namespace": "team",
+  "episode": "session",
+  "since": "2026-01-01",
+  "top_k": 8
+}
+```
+
+The candidate pool is limited to 40 hits per search. The selector keeps the first three positions and uses the text budget of the first eight, then MCP returns at most min(top_k, 8). It preserves IDs and timestamps for verification. It omits pool-level confidence and hints, which do not describe this selection. Pairing uses consecutive positions by different authors, restricted to a single session. Missing speaker labels fall back to eligible engine order. Use this for English conversations.
+
+Episode calls always disable entity expansion and reinforcement. They support memory_type, domain, source and creation-time filters. History, consolidated memories, order, refinement and score cutoffs are incompatible. For literal user and assistant author labels, a first-person question is assumed to refer to the user.
+
+HTTP mode requires a server exposing `POST /v1/recall/episode-candidates` version 1. The HTTP server embeds the query with its own model and applies tenant and namespace filters. The MCP host selects the final messages. The additional reads are separate requests, so concurrent changes may be visible between probes. Missing endpoint support fails explicitly. The client never retries an unsupported episode read as ordinary recall.

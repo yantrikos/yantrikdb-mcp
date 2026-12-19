@@ -154,6 +154,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+episode = ["nltk>=3.9,<4", "tiktoken>=0.8,<1"]
 # Legacy / higher-quality embedder: ONNX MiniLM-L6-v2 at 384 dim.
 # Required for back-compat with DBs created by yantrikdb-mcp <=0.5.3.
 # Auto-detected when an existing 384-dim DB is opened.
