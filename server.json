@@ -6,12 +6,12 @@
     "url": "https://github.com/yantrikos/yantrikdb-mcp",
     "source": "github"
   },
-  "version": "0.34.1",
+  "version": "0.34.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "yantrikdb-mcp",
-      "version": "0.34.1",
+      "version": "0.34.2",
       "transport": {
         "type": "stdio"
       },
