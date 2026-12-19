@@ -107,7 +107,9 @@ def _iso_utc(ts: float | int) -> str:
     return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _parse_timestamp(value: str | float | int, *, field: str = "as_of") -> float:
+def _parse_timestamp(
+    value: str | float | int, *, field: str = "as_of", now: float | None = None,
+) -> float:
     """Turn an agent-supplied instant into the unix float the engine requires.
 
     `db.recall_as_of()` takes a unix timestamp and NOTHING else — an ISO string
@@ -127,8 +129,18 @@ def _parse_timestamp(value: str | float | int, *, field: str = "as_of") -> float
     """
     from datetime import datetime, timezone
 
+    def checked(seconds: float | int) -> float:
+        # The response echoes UTC dates. Reject invalid or unrenderable
+        # bounds before an engine read can change access counts.
+        try:
+            ts = float(seconds)
+            datetime.fromtimestamp(ts, timezone.utc)
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ToolError(f"{field} must be a finite timestamp in the supported UTC range") from exc
+        return ts
+
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        return checked(value)
 
     s = str(value).strip()
     if not s:
@@ -139,13 +151,15 @@ def _parse_timestamp(value: str | float | int, *, field: str = "as_of") -> float
     if m:
         n = float(m.group(1))
         mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2).lower()]
-        return time.time() - (n * mult)
+        return checked((time.time() if now is None else now) - n * mult)
 
     # Bare unix timestamp (as a string).
     try:
-        return float(s)
+        seconds = float(s)
     except ValueError:
         pass
+    else:
+        return checked(seconds)
 
     # ISO date / datetime. Normalise the trailing Z that fromisoformat rejects
     # on older Pythons, and treat a naive timestamp as UTC rather than local —
@@ -162,7 +176,20 @@ def _parse_timestamp(value: str | float | int, *, field: str = "as_of") -> float
         )
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    return checked(dt.timestamp())
+
+
+def _parse_window(since: str | None, until: str | None) -> tuple[float, float]:
+    """Resolve both endpoints at one instant, even when the clock advances."""
+    now = time.time()
+    start = _parse_timestamp(since, field="since", now=now) if since is not None else 0.0
+    end = _parse_timestamp(until, field="until", now=now) if until is not None else now
+    if start >= end:
+        raise ToolError(
+            f"empty time window: since ({_iso_utc(start)}) is not before "
+            f"until ({_iso_utc(end)})"
+        )
+    return start, end
 
 
 # ── v0.10.0 response-shaping helpers ──
@@ -1192,13 +1219,7 @@ def recall(
     # worst of the three behaviors (honored > rejected > swallowed).
     time_window: tuple[float, float] | None = None
     if since is not None or until is not None:
-        ts_since = _parse_timestamp(since, field="since") if since is not None else 0.0
-        ts_until = _parse_timestamp(until, field="until") if until is not None else time.time()
-        if ts_since >= ts_until:
-            raise ToolError(
-                f"empty time window: since ({_iso_utc(ts_since)}) is not before "
-                f"until ({_iso_utc(ts_until)})"
-            )
+        ts_since, ts_until = _parse_window(since, until)
         if refine_from:
             # Older engines reject the keyword. Generic **kwargs backends
             # may silently ignore it, so require an explicit parameter.
@@ -2602,13 +2623,7 @@ def temporal(
                 'range requires `since` — the window start (e.g. "6h", '
                 '"2026-08-16", "2026-08-16T00:00:00Z", or unix seconds)'
             )
-        ts_since = _parse_timestamp(since, field="since")
-        ts_until = _parse_timestamp(until, field="until") if until else time.time()
-        if ts_since >= ts_until:
-            raise ToolError(
-                f"empty time window: since ({_iso_utc(ts_since)}) is not before "
-                f"until ({_iso_utc(ts_until)})"
-            )
+        ts_since, ts_until = _parse_window(since, until)
         if query and query.strip():
             # Relevance decides WHICH `limit` records when the window holds
             # more than fit; the window decides the candidate set; time
