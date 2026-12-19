@@ -182,6 +182,87 @@ def test_invalid_day_never_dispatches(overrides):
         recall(object(), **{"episode_day": "2026-03-08", **overrides})
 
 
+@pytest.mark.parametrize("query,expected", [
+    ("What did we discuss yesterday?", "2026-03-08"),
+    ("What did I tell you yesterday about my plans?", "2026-03-08"),
+    ("In yesterday’s chat, what did Maya book?", "2026-03-08"),
+    ("What did we talk about today?", "2026-03-09"),
+    ("What did we discuss on 2024-02-29?", "2024-02-29"),
+    ("What did we discuss last Monday?", "2026-03-02"),
+    ("What did we discuss 3 days ago?", "2026-03-06"),
+    ("What did I buy yesterday?", None),
+    ("What did we discuss about yesterday's exhibit?", None),
+    ("What did we discuss yesterday and today?", None),
+    ("What did we discuss yesterday or last week?", None),
+    ("What did we discuss yesterday's schedule for?", None),
+    ("What happened on 2026-02-10?", None),
+    ("What did we discuss on 2026-02-10 through 2026-02-12?", None),
+    ("What did we discuss on 2026-02-10T11:00:00Z?", None),
+    ("What did we discuss since yesterday?", None),
+    ("What did we discuss the day before yesterday?", None),
+    ("What happened in the chat?", None),
+])
+def test_infer_conversation_day_only(query, expected):
+    from yantrikdb_mcp.episodes import resolve_day
+
+    assert resolve_day("auto", query, "America/Chicago", now=stamp("2026-03-09T06:00:00")) == expected
+
+
+def test_relative_date_uses_local_calendar():
+    from yantrikdb_mcp.episodes import resolve_day
+
+    now = stamp("2026-01-01T02:00:00")
+    assert resolve_day("today", "", "America/Chicago", now=now) == "2025-12-31"
+    assert resolve_day("yesterday", "", "UTC", now=now) == "2025-12-31"
+    assert resolve_day("yesterday", "", "America/Chicago", now=now) == "2025-12-30"
+    with pytest.raises(ToolError, match="episode_day"):
+        resolve_day("9999999999999 days ago", "", "UTC", now=now)
+
+
+def test_inferred_day_keeps_only_the_target_conversation(encoding):
+    from yantrikdb import YantrikDB
+
+    db = YantrikDB.with_default(":memory:")
+    try:
+        lo = stamp("2026-11-01T05:00:00")
+        hi = stamp("2026-11-02T06:00:00")
+        for n, t in enumerate([lo - 1, lo, hi - 1, hi]):
+            db.record(f"Exhibit discussed on the calendar {n}", namespace="team", created_at=t)
+        args = dict(query="What did we discuss on 2026-11-01?", episode_timezone="America/Chicago")
+        inferred = recall(db, episode_day="auto", **args)
+        explicit = recall(db, episode_day="2026-11-01", **args)
+        assert inferred["results"] == explicit["results"]
+        assert sorted(h["created_at_unix"] for h in inferred["results"]) == [lo, hi - 1]
+    finally:
+        db.close()
+
+
+def test_inferred_day_http_and_fallback(encoding, monkeypatch):
+    db = HttpBackend(["http://unused.invalid"], "")
+    requests = []
+
+    def post(path, body):
+        requests.append(body)
+        return {"episode_version": 1, "results": []}
+
+    monkeypatch.setattr(db, "_post", post)
+    query = "What did we discuss on 2026-11-01?"
+    out = recall(db, query=query, episode_day="auto", episode_timezone="America/Chicago")
+    assert out["inferred_day"] == out["time_window"]["day"] == "2026-11-01"
+    assert requests[0]["time_window"] == (stamp("2026-11-01T05:00:00"),
+                                           math.nextafter(stamp("2026-11-02T06:00:00"), -math.inf))
+    assert len(requests) == 1
+    ordinary = recall(db, query=query)
+    assert "time_window" not in requests[1] and "inferred_day" not in ordinary
+    skipped = recall(db, query="When was yesterday's exhibit?", episode_day="auto")
+    assert skipped["inferred_day"] is None and "time_window" not in requests[2]
+    with pytest.raises(ToolError, match="episode_timezone"):
+        recall(db, query="no date", episode_day="auto", episode_timezone="Invalid/Zone")
+    with pytest.raises(ToolError, match="episode_day"):
+        recall(db, query="What did we discuss on 2026-02-30?", episode_day="auto")
+    assert len(requests) == 3
+
+
 def row(i):
     return dict(rid=str(i), text="Rin: Miscellaneous inventory shelf count", memory_type="episodic",
                 namespace="team", source="user", domain="art", current_status="active",

@@ -55,9 +55,29 @@ Use `episode_day` for the day the conversation was recorded. For example, to ret
 }
 ```
 
-The date must use YYYY-MM-DD. The optional timezone is an IANA name and defaults to UTC. The episode extra includes the tzdata package for systems without a timezone database. Each boundary uses the local offset in effect at that midnight. The response reports `time_window.day`, `timezone`, the inclusive UTC `since` and the exclusive UTC `until_exclusive`. For this example the interval starts at 05:00 UTC and ends the following day at 06:00 UTC. An invalid date, skipped day or unknown timezone produces an error before recall.
+An explicit date uses YYYY-MM-DD. The optional timezone is an IANA name and defaults to UTC. The episode extra includes the tzdata package for systems without a timezone database. Each boundary uses the local offset in effect at that midnight. The response reports `time_window.day`, `timezone`, the inclusive UTC `since` and the exclusive UTC `until_exclusive`. For this example the interval starts at 05:00 UTC and ends the following day at 06:00 UTC. An invalid date, skipped day or unknown timezone produces an error before recall.
 
 Use this filter only with an episode mode. Omit `since` and `until` when using it. The search stays within the requested day even when it finds no match. If the event was discussed on another day, use the conversation date or search without a date filter.
+
+### Relative dates and explicit conversation cues
+
+Pass `episode_day` as `today`, `yesterday`, `3 days ago` or `last Monday` to resolve a day in the requested timezone. Last Monday means the most recent Monday strictly before today, including when today is Monday. These are calendar dates. A rolling 24-hour window uses `since` instead.
+
+For optional English cue recognition, pass
+
+```json
+{
+  "query": "What did we discuss yesterday about the exhibit?",
+  "namespace": "team",
+  "episode": "session",
+  "episode_day": "auto",
+  "episode_timezone": "America/Chicago"
+}
+```
+
+Auto recognizes a small set of phrases tying a date to a conversation, including “What did we discuss on 2026-11-01?” and “In yesterday's chat, what did I say?” The original question stays intact for ranking. A recognized cue sets `inferred_day` and applies the same window as an explicit day. No matches means an empty result within that day.
+
+When no supported cue is present, auto returns `inferred_day: null` and searches across dates with the other filters unchanged. This includes “What did I buy yesterday?” because the purchase date alone does not tell us when it was discussed. Auto also declines multiple recognized dates. Use a specific day or explicit bounds whenever the date must be enforced. Omitting `episode_day` keeps ordinary episode behavior.
 
 ### Revisiting a known time
 

@@ -4,19 +4,84 @@ from ._compat import ToolError
 from .http_backend import HttpBackend
 
 
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_ISO = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+_RELATIVE = r"today|yesterday|[0-9]{1,6} days? ago|last (?:" + "|".join(_WEEKDAYS) + r")"
+
+
+def _timezone(name):
+    from datetime import timezone
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        return timezone.utc if name == "UTC" else ZoneInfo(name)
+    except (TypeError, ValueError, ZoneInfoNotFoundError, OSError) as exc:
+        raise ToolError("episode_timezone must be an available IANA timezone such as America/Chicago") from exc
+
+
+def _conversation_cue(query):
+    """Require an explicit link to the conversation. Decline ambiguous or quoted cues."""
+    import re
+
+    text = " ".join(query.casefold().replace("’", "'").split())
+    if re.search(r'["“”‘]|\b(?:or|and|through|until|since|between|except|not)\b', text):
+        return None
+    matches = list(re.finditer(rf"\b(?:{_ISO}|{_RELATIVE})\b", text))
+    if len(matches) != 1:
+        return None
+    cue = matches[0]
+    before, after = text[:cue.start()], text[cue.end():]
+    if (re.fullmatch(r"(?:(?:in|from|during) )?", before)
+            and re.match(r"'s (?:chat|conversation|discussion)\b", after)):
+        return cue.group()
+    if (re.fullmatch(r"(?:what did (?:we (?:discuss|talk about)|i (?:tell|ask) you|you tell me)"
+                     r"|what (?:we discussed|i told you)|(?:in |from |during )?(?:our|the) "
+                     r"(?:chat|conversation|discussion)) (?:on )?", before)
+            and re.fullmatch(r"[?.!]*| (?:about|regarding) .+|, .+", after)):
+        return cue.group()
+    return None
+
+
+def resolve_day(value: str, query: str, zone_name: str, *, now=None) -> str | None:
+    """Resolve relative days in the requested zone. Only auto may abstain."""
+    import re
+    from datetime import datetime, timedelta
+
+    zone = _timezone(zone_name)
+    if not isinstance(value, str):
+        raise ToolError("episode_day must be a date or a supported relative day")
+    token = value.strip().casefold()
+    if token == "auto":
+        token = _conversation_cue(query)
+        if token is None:
+            return None
+    if re.fullmatch(_ISO, token):
+        return token  # day_window validates the calendar date before dispatch.
+    if not re.fullmatch(_RELATIVE, token):
+        raise ToolError("episode_day expects YYYY-MM-DD, today, yesterday, N days ago, last weekday or auto")
+    today = datetime.now(zone).date() if now is None else datetime.fromtimestamp(now, zone).date()
+    if token.startswith("last "):
+        weekday = _WEEKDAYS.index(token[5:])
+        offset = (today.weekday() - weekday) % 7 or 7
+    elif token in ("today", "yesterday"):
+        offset = int(token == "yesterday")
+    else:
+        offset = int(token.split()[0])
+    try:
+        return (today - timedelta(days=offset)).isoformat()
+    except OverflowError as exc:
+        raise ToolError("episode_day is outside the supported calendar") from exc
+
+
 def day_window(day: str, zone_name: str) -> tuple[float, float]:
     """Convert a local date to the engine's inclusive creation-time bounds."""
     import math
     import re
     from datetime import date, datetime, time, timedelta, timezone
-    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-    if not isinstance(day, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+    if not isinstance(day, str) or not re.fullmatch(_ISO, day):
         raise ToolError("episode_day must be YYYY-MM-DD")
-    try:
-        zone = timezone.utc if zone_name == "UTC" else ZoneInfo(zone_name)
-    except (TypeError, ValueError, ZoneInfoNotFoundError, OSError) as exc:
-        raise ToolError("episode_timezone must be an available IANA timezone such as America/Chicago") from exc
+    zone = _timezone(zone_name)
     try:
         local = date.fromisoformat(day)
         # Adjacent local midnights can be 23 or 25 hours apart. Use the

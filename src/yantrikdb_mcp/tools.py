@@ -1220,8 +1220,8 @@ def recall(
             times without borrowing terms. Max 8. No reinforcement or entity expansion.
             For an exact creation time, set since and until to the same created_at_unix
             string. A bare since or until date means midnight UTC.
-        episode_day: Search one creation day (YYYY-MM-DD) in episode mode.
-            Use this only when the conversation date is known. Excludes since/until.
+        episode_day: YYYY-MM-DD, today, yesterday, N days ago, last Monday, or auto.
+            Auto uses explicit English chat dates, otherwise searches all days. Excludes since/until.
         episode_timezone: IANA timezone for episode_day, e.g. America/Chicago. Default UTC.
         episode_tokens: Optional total episode text budget. Skips turns that do not fit.
         skip_reinforce: Don't count the hits as accessed (for hooks, audits, evals).
@@ -1238,10 +1238,12 @@ def recall(
     if episode_day is not None:
         if episode is None or since is not None or until is not None:
             raise ToolError("episode_day requires an episode mode and cannot combine with since or until")
-        from .episodes import day_window
+        from .episodes import day_window, resolve_day
 
         zone = "UTC" if episode_timezone is None else episode_timezone
-        time_window = day_window(episode_day, zone)
+        resolved_day = resolve_day(episode_day, query, zone)
+        if resolved_day is not None:
+            time_window = day_window(resolved_day, zone)
     elif episode_timezone is not None:
         raise ToolError("episode_timezone requires episode_day")
     elif since is not None or until is not None:
@@ -1297,11 +1299,13 @@ def recall(
         out = {"episode": episode, "count": len(items), "results": items}
         if episode_tokens is not None:
             out["episode_tokens"] = episode_tokens
+        if episode_day is not None and episode_day.strip().casefold() == "auto":
+            out["inferred_day"] = resolved_day
         if episode_day is not None and time_window is not None:
             import math
 
             out["time_window"] = {
-                "day": episode_day, "timezone": zone, "since": _iso_utc(time_window[0]),
+                "day": resolved_day, "timezone": zone, "since": _iso_utc(time_window[0]),
                 "until_exclusive": _iso_utc(math.nextafter(time_window[1], math.inf)),
             }
         elif time_window is not None:
