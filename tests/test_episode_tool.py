@@ -349,3 +349,48 @@ def test_extended_requires_engine_support_only_when_requested(encoding, monkeypa
     assert recall(object())["count"] == 0
     with pytest.raises(ToolError, match="newer"):
         recall(object(), episode="extended")
+
+
+@pytest.mark.parametrize("opts", [
+    {"episode_keep_tokens": 1}, {"episode_keep_tokens": 6, "episode_tokens": 5},
+    {"episode_keep_tokens": 0, "episode_tokens": 8},
+    {"episode_keep_tokens": False, "episode_tokens": 8},
+    {"episode_keep_tokens": 3.2, "episode_tokens": 8},
+    {"episode_keep_tokens": 1, "episode_tokens": 8, "episode": None},
+])
+def test_keep_tokens_invalid_before_dispatch(opts):
+    with pytest.raises(ToolError, match="episode_"):
+        recall(object(), **opts)
+
+
+@pytest.mark.parametrize("mode", ["session", "paired", "speaker", "extended"])
+def test_keep_tokens_preserves_http_prefix_and_scope(encoding, monkeypatch, mode):
+    db = HttpBackend(["http://unused.invalid"], "")
+    calls = []
+
+    def post(path, body):
+        calls.append((path, body))
+        rows = [dict(row(i), text=text, created_at=1000.) for i, text in
+                enumerate(["first", "a longer turn", "yes", "here"])]
+        return {"episode_version": 1, "results": rows}
+
+    monkeypatch.setattr(db, "_post", post)
+    opts = dict(episode=mode, since="999", until="1001")
+    small = recall(db, episode_tokens=12, **opts)
+    ordinary = recall(db, episode_tokens=18, **opts)
+    assert [x["rid"] for x in ordinary["results"]] == ["0", "1"]
+    assert "episode_keep_tokens" not in ordinary
+    larger = recall(db, episode_tokens=25, episode_keep_tokens=12, **opts)
+    assert [x["rid"] for x in larger["results"]] == ["0", "2", "3", "1"]
+    assert larger["results"][:3] == small["results"]
+    assert larger["episode_keep_tokens"] == 12 and larger["episode_tokens"] == 25
+    assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
+    assert calls[0][1]["time_window"] == (999., 1001.)
+
+
+def test_keep_tokens_rejects_unsupported_engines(encoding, monkeypatch):
+    import yantrikdb.episode
+
+    monkeypatch.setattr(yantrikdb.episode, "recall_episode", lambda *args, **kwargs: [])
+    with pytest.raises(ToolError, match="episode_keep_tokens"):
+        recall(object(), episode_tokens=272, episode_keep_tokens=240)

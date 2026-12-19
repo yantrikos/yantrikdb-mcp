@@ -1165,6 +1165,7 @@ def recall(
     episode_tokens: int | None = None,
     episode_day: str | None = None,
     episode_timezone: str | None = None,
+    episode_keep_tokens: int | None = None,
 ) -> str:
     """Search memories by semantic similarity, or refine low-confidence results.
 
@@ -1225,6 +1226,7 @@ def recall(
             Auto uses explicit English chat dates, otherwise searches all days. Excludes since/until.
         episode_timezone: IANA timezone for episode_day, e.g. America/Chicago. Default UTC.
         episode_tokens: Optional total episode text budget. Skips turns that do not fit.
+        episode_keep_tokens: Pack this smaller cap first, then append skipped turns up to episode_tokens.
         skip_reinforce: Don't count the hits as accessed (for hooks, audits, evals).
     """
     db = _get_db(ctx)
@@ -1276,6 +1278,10 @@ def recall(
 
     if episode_tokens is not None and (episode is None or type(episode_tokens) is not int or episode_tokens < 1):
         raise ToolError("episode_tokens requires an episode mode and a positive integer")
+    if episode_keep_tokens is not None and (
+            type(episode_keep_tokens) is not int or episode_tokens is None
+            or not 1 <= episode_keep_tokens <= episode_tokens):
+        raise ToolError("episode_keep_tokens must be between 1 and the supplied episode_tokens cap")
     if episode is not None:
         if (refine_from is not None or refine_exclude is not None or include_consolidated
                 or include_superseded or order is not None or min_score_ratio is not None):
@@ -1285,7 +1291,7 @@ def recall(
         from .episodes import episode_hits
 
         hits = episode_hits(db, episode, query, namespace, memory_type, domain, source,
-                            time_window, episode_tokens)
+                            time_window, episode_tokens, episode_keep_tokens)
         items = []
         for row in hits[:min(top_k, 12 if episode == "extended" else 8)]:
             item = {k: row[k] for k in ("rid", "text", "type", "current_status")}
@@ -1300,6 +1306,8 @@ def recall(
         out = {"episode": episode, "count": len(items), "results": items}
         if episode_tokens is not None:
             out["episode_tokens"] = episode_tokens
+        if episode_keep_tokens is not None:
+            out["episode_keep_tokens"] = episode_keep_tokens
         if episode_day is not None and episode_day.strip().casefold() == "auto":
             out["inferred_day"] = resolved_day
         if episode_day is not None and time_window is not None:

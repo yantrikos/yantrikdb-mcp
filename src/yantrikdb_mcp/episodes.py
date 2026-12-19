@@ -130,7 +130,8 @@ class _HttpEpisodes:
         return rows
 
 
-def episode_hits(db, mode, query, namespace, memory_type, domain, source, time_window, token_limit):
+def episode_hits(db, mode, query, namespace, memory_type, domain, source, time_window, token_limit,
+                 keep_tokens=None):
     if mode not in ("paired", "session", "speaker", "extended"):
         raise ToolError("episode must be paired, session, speaker or extended")
     if not namespace or not namespace.strip():
@@ -141,16 +142,20 @@ def episode_hits(db, mode, query, namespace, memory_type, domain, source, time_w
 
         encoding = tiktoken.get_encoding("cl100k_base")
         backend = _HttpEpisodes(db) if isinstance(db, HttpBackend) else db
-        if mode == "extended":
+        if mode == "extended" or keep_tokens is not None:
             from inspect import signature
 
-            if "extended" not in signature(recall_episode).parameters:
+            params = signature(recall_episode).parameters
+            if keep_tokens is not None and "keep_text_tokens" not in params:
+                raise ToolError("episode_keep_tokens requires a newer yantrikdb.episode engine")
+            if mode == "extended" and "extended" not in params:
                 raise ToolError("Extended episodes require a newer yantrikdb.episode engine")
         return recall_episode(
             backend, query, namespace=namespace, time_window=time_window, memory_type=memory_type,
             domain=domain, source=source, use_context=mode != "speaker",
             search_session_times=mode != "paired",
             **({"extended": True} if mode == "extended" else {}),
+            **({"keep_text_tokens": keep_tokens} if keep_tokens is not None else {}),
             **({"max_text_tokens": token_limit} if token_limit is not None else {}),
             count_tokens=lambda text: len(encoding.encode_ordinary(text)),
         )

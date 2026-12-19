@@ -107,6 +107,27 @@ An instant works best for transcripts stored with a shared session timestamp. It
 
 The optional positive integer episode_tokens limits the sum of text tokens in the response, using cl100k_base. Messages that do not fit are skipped in selection order. Shorter, later turns can still fit. Metadata, JSON syntax and prompt wrappers are outside the limit. The reply echoes the requested cap. It can contain zero messages when none fits. This option requires an engine build supporting max_text_tokens.
 
+### Increasing the text budget without losing a shorter turn
+
+If a 240-token response looks incomplete, repeat the same episode request with `episode_keep_tokens` set to 240 and `episode_tokens` set to the new total. For example,
+
+```json
+{
+  "query": "Which venues did Maya consider for the exhibit?",
+  "namespace": "team",
+  "episode": "session",
+  "top_k": 8,
+  "episode_keep_tokens": 240,
+  "episode_tokens": 272
+}
+```
+
+The selector packs the ordinary 240-token result first. It then revisits skipped messages in their original order, using the remaining space up to 272 text tokens in total. This prevents an earlier long message from replacing a later short one as the limit grows. If no skipped message fits, the response stays the same. The original mode and `top_k` still limit the number of results. Use `extended` with a higher `top_k` if all eight slots are already occupied.
+
+This works in all four episode modes and requires a local Python engine that supports `keep_text_tokens`, including for HTTP backends. It uses the same searches as the chosen mode. Both limits must be positive integers and `episode_keep_tokens` cannot exceed `episode_tokens`. The response echoes both values. The smaller cap describes an ordinary single-pass selection from the current candidates. No earlier request is cached. Changed data, a different order, a smaller `top_k` or chaining successive two-pass calls can change which messages appear.
+
+### Candidate scope
+
 The candidate pool is limited to 40 hits per search. The selector keeps the first three positions and uses the text budget of the first eight, then MCP returns at most min(top_k, 8) in the three original modes. Extended mode allows min(top_k, 12). It preserves IDs and timestamps for verification. It omits pool-level confidence and hints, which do not describe this selection. Pairing uses consecutive positions by different authors, restricted to a single session. With the mixed-store engine update, notes without a speaker label keep their original slots. They cannot supply conversational context. If all flexible slots are notes, the engine skips the timestamp probes. Earlier episode builds fall back to engine order for the whole pool when one speaker label is missing. Use this for English conversations.
 
 Episode calls always disable entity expansion and reinforcement. They support memory_type, domain, source and creation-time filters. History, consolidated memories, order, refinement and score cutoffs are incompatible. For literal user and assistant author labels, a first-person question is assumed to refer to the user.
