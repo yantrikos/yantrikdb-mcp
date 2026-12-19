@@ -2,6 +2,8 @@
 
 Use the optional episode parameter on the existing recall tool to look for a reply whose topic may only be clear from another turn. Leave it unset for ordinary recall. The feature requires the experimental YantrikDB Python package containing `yantrikdb.episode.recall_episode` on the MCP host, including when using a remote server. The MCP `episode` extra supplies nltk and tiktoken. Make the cl100k_base encoding available locally before running offline. The tokenizer may download its dictionary on first use.
 
+For Windows stdio clients with SciPy installed, add `--preload-episodes` to the server arguments if the first episode query hangs. For example, run `python -m yantrikdb_mcp --preload-episodes`. This loads the NLTK stemmer before the stdio reader starts. Ordinary startup keeps optional episode imports lazy.
+
 Use one explicit namespace and trusted metadata on each record. Store the author as speaker, a conversation key as session_id and the original zero-based integer position as turn_index. Preserve gaps from removed turns. The Python session_records helper prepares this format for record_batch. When importing a transcript with a single known timestamp, use it as created_at on every turn. Preserve distinct timestamps when known.
 
 | episode value | Behavior |
@@ -9,6 +11,7 @@ Use one explicit namespace and trusted metadata on each record. Store the author
 | paired | One search. Use adjacent turns and first-person cues. |
 | session | Also probe up to two session timestamps for immediate neighbors. |
 | speaker | Use the same timestamp probes and score turns on their own words and author. |
+| extended | Keep the session results and append up to four more turns from the same candidates. |
 
 Example MCP arguments
 
@@ -22,6 +25,23 @@ Example MCP arguments
   "episode_tokens": 240
 }
 ```
+
+### More evidence across conversations
+
+When a question needs evidence from several conversations, try
+
+```json
+{
+  "query": "Which venues did Maya consider for the exhibit?",
+  "namespace": "team",
+  "episode": "extended",
+  "top_k": 12
+}
+```
+
+Extended mode requires a Python engine with `recall_episode(..., extended=True)` on the MCP host. It uses the same searches and scope as session mode. It keeps the first eight results in order and can append four whole messages using up to 512 additional text tokens, at most 256 each. The default `top_k` of 10 leaves room for two additions after eight results. The optional `episode_tokens` cap covers the entire response text including additions. Messages skipped for that cap can leave fewer than eight original results.
+
+The selector alternates between conversation scores and candidate order for the requested speaker, using all labelled speakers when none is identified. It can surface a reply without a literal topic match. Check the returned text for relevance. It cannot recover messages missing from the candidate pool. An explicit day or time range still limits every search.
 
 ### Retrying a conversation import
 
@@ -87,7 +107,7 @@ An instant works best for transcripts stored with a shared session timestamp. It
 
 The optional positive integer episode_tokens limits the sum of text tokens in the response, using cl100k_base. Messages that do not fit are skipped in selection order. Shorter, later turns can still fit. Metadata, JSON syntax and prompt wrappers are outside the limit. The reply echoes the requested cap. It can contain zero messages when none fits. This option requires an engine build supporting max_text_tokens.
 
-The candidate pool is limited to 40 hits per search. The selector keeps the first three positions and uses the text budget of the first eight, then MCP returns at most min(top_k, 8). It preserves IDs and timestamps for verification. It omits pool-level confidence and hints, which do not describe this selection. Pairing uses consecutive positions by different authors, restricted to a single session. With the mixed-store engine update, notes without a speaker label keep their original slots. They cannot supply conversational context. If all flexible slots are notes, the engine skips the timestamp probes. Earlier episode builds fall back to engine order for the whole pool when one speaker label is missing. Use this for English conversations.
+The candidate pool is limited to 40 hits per search. The selector keeps the first three positions and uses the text budget of the first eight, then MCP returns at most min(top_k, 8) in the three original modes. Extended mode allows min(top_k, 12). It preserves IDs and timestamps for verification. It omits pool-level confidence and hints, which do not describe this selection. Pairing uses consecutive positions by different authors, restricted to a single session. With the mixed-store engine update, notes without a speaker label keep their original slots. They cannot supply conversational context. If all flexible slots are notes, the engine skips the timestamp probes. Earlier episode builds fall back to engine order for the whole pool when one speaker label is missing. Use this for English conversations.
 
 Episode calls always disable entity expansion and reinforcement. They support memory_type, domain, source and creation-time filters. History, consolidated memories, order, refinement and score cutoffs are incompatible. For literal user and assistant author labels, a first-person question is assumed to refer to the user.
 

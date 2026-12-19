@@ -82,6 +82,8 @@ def build_parser(subcommands: bool = True) -> argparse.ArgumentParser:
                              "becomes 127.0.0.1 in 0.29)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT,
                         help=f"Port for SSE/HTTP (default: {DEFAULT_PORT})")
+    parser.add_argument("--preload-episodes", action="store_true",
+                        help="Load the optional episode stemmer before starting the stdio reader")
     parser.add_argument("--version", "-V", action="store_true",
                         help="Show version and exit")
 
@@ -200,6 +202,15 @@ def main(argv=None):
     if args.transport in ("sse", "streamable-http"):
         _run_network(args.transport, args.host, args.port)
     else:
+        if args.preload_episodes:
+            # Some Windows SciPy builds stall while loading BLAS via NLTK
+            # after the stdio reader starts. Keep normal startup lazy.
+            try:
+                from nltk.stem.snowball import EnglishStemmer
+
+                EnglishStemmer()
+            except ImportError:
+                parser.error("--preload-episodes requires the episode extra with nltk")
         mcp.run(transport="stdio")
 
 

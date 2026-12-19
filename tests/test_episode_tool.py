@@ -318,3 +318,34 @@ def test_reject_unsupported_or_out_of_scope_response(reply, encoding, monkeypatc
     monkeypatch.setattr(db, "_post", lambda *args: reply)
     with pytest.raises(ToolError):
         recall(db, since="999", until="2001")
+
+
+@pytest.mark.parametrize("top_k,expected", [(6, 6), (8, 8), (10, 10), (12, 12), (40, 12)])
+def test_extended_http_respects_top_k_and_original_prefix(encoding, monkeypatch, top_k, expected):
+    db = HttpBackend(["http://unused.invalid"], "")
+    calls = []
+
+    def post(path, body):
+        calls.append((path, body))
+        hits = [dict(row(i), text=f"Rin: Exhibit plan {i}", created_at=1000.) for i in range(20)]
+        return {"episode_version": 1, "results": hits}
+
+    monkeypatch.setattr(db, "_post", post)
+    opts = dict(since="999", until="1001", top_k=top_k)
+    prior = recall(db, **opts)
+    out = recall(db, episode="extended", **opts)
+    assert out["episode"] == "extended" and out["count"] == expected
+    assert out["results"][:8] == prior["results"]
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert calls[0][0] == "/v1/recall/episode-candidates"
+    limited = recall(db, episode="extended", episode_tokens=180, **opts)
+    assert sum(len(r["text"]) for r in limited["results"]) <= 180
+
+
+def test_extended_requires_engine_support_only_when_requested(encoding, monkeypatch):
+    import yantrikdb.episode
+
+    monkeypatch.setattr(yantrikdb.episode, "recall_episode", lambda *args, **kwargs: [])
+    assert recall(object())["count"] == 0
+    with pytest.raises(ToolError, match="newer"):
+        recall(object(), episode="extended")

@@ -149,3 +149,14 @@ def test_run_network_refuses_mismatched_keys(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as exc:
         yantrikdb_mcp._run_network("streamable-http", "127.0.0.1", 18998)
     assert exc.value.code == 2 and served == []
+
+
+def test_episode_preload_precedes_stdio_and_is_optional(monkeypatch):
+    snowball = pytest.importorskip("nltk.stem.snowball")
+    events = []
+    monkeypatch.setattr(snowball, "EnglishStemmer", lambda: events.append("stemmer"))
+    monkeypatch.setattr(yantrikdb_mcp.mcp, "run", lambda transport: events.append(transport))
+    main([])
+    assert events == ["stdio"]
+    main(["--preload-episodes"])
+    assert events == ["stdio", "stemmer", "stdio"]
