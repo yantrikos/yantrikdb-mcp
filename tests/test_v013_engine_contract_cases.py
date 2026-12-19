@@ -114,12 +114,21 @@ def test_engine_min_score_ratio_matches_a_client_side_filter(db):
     the day the engine starts backfilling we find out here instead of through
     a quietly different result set.
     """
+    import json
+    from types import SimpleNamespace
+
+    from yantrikdb_mcp.tools import recall
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(
+        lifespan_context={"lazy": SimpleNamespace(db=db)}
+    ))
     for ratio in (0.5, 0.8, 0.95):
-        engine_rows = db.recall(query="deploy configuration", namespace="v13",
-                                top_k=5, min_score_ratio=ratio)
-        base = db.recall(query="deploy configuration", namespace="v13", top_k=5)
-        top = max((r.get("score", 0.0) for r in base), default=0.0)
-        client_rows = [r for r in base if r.get("score", 0.0) >= ratio * top]
+        args = {
+            "query": "deploy configuration", "namespace": "v13", "top_k": 5,
+            "expand_entities": False, "min_score_ratio": ratio,
+        }
+        engine_rows = db.recall(**args)
+        client_rows = json.loads(recall(ctx=ctx, **args))["results"]
         assert [r.get("rid") for r in engine_rows] == [r.get("rid") for r in client_rows], (
             f"engine min_score_ratio={ratio} diverged from a client-side ratio "
             f"filter — the tool layer's client-side implementation is no longer "
