@@ -13,6 +13,7 @@ Use one explicit namespace and trusted metadata on each record. Store the author
 | speaker | Use the same timestamp probes and score turns on their own words and author. |
 | extended | Keep the session results and append up to four more turns from the same candidates. |
 | adaptive | Keep a smaller session response and use open slots for strong matches. Up to eight turns. |
+| adaptive_extended | Keep the adaptive response, then fit up to four additional matches under the same total text limit. |
 
 Example MCP arguments
 
@@ -45,6 +46,23 @@ The default first pass packs the ordinary session selection at 240 text tokens. 
 Set `episode_tokens` for a different ceiling. The starting limit is the smaller of 240 and that ceiling. To set both explicitly, pass `episode_keep_tokens` and `episode_tokens`. The response echoes the effective limits. When the two limits are equal, strong matches can still fill space left over from skipped turns. The first pass stays in front, so a low `top_k` may hide additions. The prefix guarantee assumes the same candidates, order, tokenizer and result limit. If you want to revisit only messages from the original eight, use session mode with both limits.
 
 Adaptive mode needs a local Python engine supporting `recall_episode(..., adaptive=True)`, including for HTTP backends. It uses the same namespace, time and other filters as session mode.
+
+### More messages within the adaptive budget
+
+Use `adaptive_extended` when several short messages might contain different parts of an answer.
+
+```json
+{
+  "query": "Which venues did Maya consider for the exhibit?",
+  "namespace": "team",
+  "episode": "adaptive_extended",
+  "top_k": 12
+}
+```
+
+This mode preserves the adaptive results in order for the same candidates, tokenizer and limits. It revisits the pool for up to four more topic matches, including adjacent replies. The additions use conversation score order without the 80% threshold. Each must fit in full, with a per-addition maximum of 256 text tokens. The default **total** remains 304 tokens, including the initial adaptive response. There is no separate 512-token allowance. Metadata and JSON are extra.
+
+The default `top_k` of 10 may hide the last two additions. Set `episode_tokens` and `episode_keep_tokens` as for adaptive mode. Namespace and time filters apply throughout. No extra database call is made. The Python engine on the MCP host must support combining `adaptive=True` and `extended=True` in one call.
 
 ### More evidence across conversations
 
@@ -148,7 +166,7 @@ This two-pass rule applies to paired, speaker, session and extended modes and re
 
 ### Candidate scope
 
-The candidate pool is limited to 40 hits per search. The selector keeps the first three positions and uses the text budget of the first eight, then MCP returns at most min(top_k, 8) in paired, speaker, session and adaptive modes. Extended mode allows min(top_k, 12). It preserves IDs and timestamps for verification. It omits pool-level confidence and hints, which do not describe this selection. Pairing uses consecutive positions by different authors, restricted to a single session. With the mixed-store engine update, notes without a speaker label keep their original slots. They cannot supply conversational context. If all flexible slots are notes, the engine skips the timestamp probes. Earlier episode builds fall back to engine order for the whole pool when one speaker label is missing. Use this for English conversations.
+The candidate pool is limited to 40 hits per search. The selector keeps the first three positions and uses the text budget of the first eight, then MCP returns at most min(top_k, 8) in paired, speaker, session and adaptive modes. Extended and adaptive_extended allow min(top_k, 12). It preserves IDs and timestamps for verification. It omits pool-level confidence and hints, which do not describe this selection. Pairing uses consecutive positions by different authors, restricted to a single session. With the mixed-store engine update, notes without a speaker label keep their original slots. They cannot supply conversational context. If all flexible slots are notes, the engine skips the timestamp probes. Earlier episode builds fall back to engine order for the whole pool when one speaker label is missing. Use this for English conversations.
 
 Episode calls always disable entity expansion and reinforcement. They support memory_type, domain, source and creation-time filters. History, consolidated memories, order, refinement and score cutoffs are incompatible. For literal user and assistant author labels, a first-person question is assumed to refer to the user.
 

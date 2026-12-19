@@ -429,3 +429,37 @@ def test_adaptive_requires_matching_engine(encoding, monkeypatch):
     monkeypatch.setattr(yantrikdb.episode, "recall_episode", lambda *args, **kwargs: [])
     with pytest.raises(ToolError, match="newer"):
         recall(object(), episode="adaptive")
+
+
+@pytest.mark.parametrize("top_k,expected", [(6, 6), (10, 10), (12, 12), (30, 12)])
+def test_adaptive_extended_respects_adaptive_prefix_and_total_text(encoding, monkeypatch, top_k, expected):
+    db = HttpBackend(["http://unused.invalid"], "")
+    calls = []
+
+    def post(path, body):
+        calls.append((path, body))
+        rows = [dict(row(i), text=f"Rin: Exhibit plan {i}", created_at=1000.) for i in range(20)]
+        return {"episode_version": 1, "results": rows}
+
+    monkeypatch.setattr(db, "_post", post)
+    opts = dict(query="Which exhibit did Rin book?", since="999", until="1001", top_k=top_k)
+    base = recall(db, episode="adaptive", **opts)
+    out = recall(db, episode="adaptive_extended", **opts)
+    assert out["results"][:base["count"]] == base["results"]
+    assert out["count"] == expected
+    assert out["episode_tokens"] == 304 and out["episode_keep_tokens"] == 240
+    limited = recall(db, episode="adaptive_extended", episode_tokens=90, episode_keep_tokens=60, **opts)
+    assert sum(len(r["text"]) for r in limited["results"]) <= 90
+    assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
+
+
+def test_adaptive_extended_requires_combination_support(encoding, monkeypatch):
+    import yantrikdb.episode
+
+    def old_engine(*args, adaptive=False, extended=False, keep_text_tokens=None, **opts):
+        assert adaptive and extended
+        raise ValueError("adaptive and extended cannot be combined")
+
+    monkeypatch.setattr(yantrikdb.episode, "recall_episode", old_engine)
+    with pytest.raises(ToolError, match="newer"):
+        recall(object(), episode="adaptive_extended")

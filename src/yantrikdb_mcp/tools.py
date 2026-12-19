@@ -1221,7 +1221,8 @@ def recall(
             times without borrowing terms. Max 8. extended adds up to four turns
             to session (top_k=12, up to 512 extra text tokens). adaptive keeps a
             240-token session prefix and fills open slots with strong matches up to
-            304 tokens. Max 8. No reinforcement or entity expansion.
+            304 tokens. Max 8. adaptive_extended adds up to four more matches
+            within that same total cap (top_k=12). No reinforcement or entity expansion.
             For an exact creation time, set since and until to the same created_at_unix
             string. A bare since or until date means midnight UTC.
         episode_day: YYYY-MM-DD, today, yesterday, N days ago, last Monday, or auto.
@@ -1290,7 +1291,7 @@ def recall(
             raise ToolError("episode cannot combine with history, refinement, order or score cutoff")
         if top_k < 1:
             raise ToolError("episode needs a positive top_k")
-        if episode == "adaptive":
+        if episode in ("adaptive", "adaptive_extended"):
             if episode_tokens is None:
                 episode_tokens = 304
             if episode_keep_tokens is None:
@@ -1300,7 +1301,8 @@ def recall(
         hits = episode_hits(db, episode, query, namespace, memory_type, domain, source,
                             time_window, episode_tokens, episode_keep_tokens)
         items = []
-        for row in hits[:min(top_k, 12 if episode == "extended" else 8)]:
+        limit = 12 if episode in ("extended", "adaptive_extended") else 8
+        for row in hits[:min(top_k, limit)]:
             item = {k: row[k] for k in ("rid", "text", "type", "current_status")}
             item["created_at"] = _iso_utc(row["created_at"])
             item["created_at_unix"] = row["created_at"]

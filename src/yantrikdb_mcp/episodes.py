@@ -132,8 +132,8 @@ class _HttpEpisodes:
 
 def episode_hits(db, mode, query, namespace, memory_type, domain, source, time_window, token_limit,
                  keep_tokens=None):
-    if mode not in ("paired", "session", "speaker", "extended", "adaptive"):
-        raise ToolError("episode must be paired, session, speaker, extended or adaptive")
+    if mode not in ("paired", "session", "speaker", "extended", "adaptive", "adaptive_extended"):
+        raise ToolError("episode must be paired, session, speaker, extended, adaptive or adaptive_extended")
     if not namespace or not namespace.strip():
         raise ToolError("episode needs an explicit namespace")
     try:
@@ -142,21 +142,26 @@ def episode_hits(db, mode, query, namespace, memory_type, domain, source, time_w
 
         encoding = tiktoken.get_encoding("cl100k_base")
         backend = _HttpEpisodes(db) if isinstance(db, HttpBackend) else db
-        if mode in ("extended", "adaptive") or keep_tokens is not None:
+        features = {}
+        if mode in ("adaptive", "adaptive_extended"):
+            features["adaptive"] = True
+        if mode in ("extended", "adaptive_extended"):
+            features["extended"] = True
+        if features or keep_tokens is not None:
             from inspect import signature
 
             params = signature(recall_episode).parameters
-            if mode == "adaptive" and "adaptive" not in params:
+            if "adaptive" in features and "adaptive" not in params:
                 raise ToolError("Adaptive episodes require a newer yantrikdb.episode engine")
             if keep_tokens is not None and "keep_text_tokens" not in params:
                 raise ToolError("episode_keep_tokens requires a newer yantrikdb.episode engine")
-            if mode == "extended" and "extended" not in params:
+            if "extended" in features and "extended" not in params:
                 raise ToolError("Extended episodes require a newer yantrikdb.episode engine")
         return recall_episode(
             backend, query, namespace=namespace, time_window=time_window, memory_type=memory_type,
             domain=domain, source=source, use_context=mode != "speaker",
             search_session_times=mode != "paired",
-            **({mode: True} if mode in ("extended", "adaptive") else {}),
+            **features,
             **({"keep_text_tokens": keep_tokens} if keep_tokens is not None else {}),
             **({"max_text_tokens": token_limit} if token_limit is not None else {}),
             count_tokens=lambda text: len(encoding.encode_ordinary(text)),
@@ -166,5 +171,8 @@ def episode_hits(db, mode, query, namespace, memory_type, domain, source, time_w
     except ToolError:
         raise
     except Exception as exc:
+        if (mode == "adaptive_extended" and isinstance(exc, ValueError)
+                and str(exc) == "adaptive and extended cannot be combined"):
+            raise ToolError("adaptive_extended requires a newer yantrikdb.episode engine") from exc
         # Keep connection details and raw response bodies out of tool errors.
         raise ToolError("Episode recall failed. Check the backend, episode endpoint and tokenizer.") from exc
