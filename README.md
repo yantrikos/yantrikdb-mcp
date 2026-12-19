@@ -121,7 +121,7 @@ silently diverge until restarted, and each one loads its own embedder.
 
 | Command | What it does |
 |---|---|
-| `service install [--port 8420] [--dry-run]` | Creates `~/.yantrikdb/api-key` if missing (owner-only, never printed) and runs `<python> -m yantrikdb_mcp --transport streamable-http --host 127.0.0.1 --port 8420` with `YANTRIKDB_API_KEY_FILE` and `YANTRIKDB_STATELESS_HTTP=1` under a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows; falls back to the Startup folder if `schtasks` refuses). Copies `YANTRIKDB_DB_PATH`, `YANTRIKDB_EMBEDDER`, `YANTRIKDB_EMBEDDING_MODEL`, `YANTRIKDB_EMBEDDING_DIM`, `YANTRIKDB_TOOL_PROFILE` and `YANTRIKDB_MCP_UPDATES` from your shell into the service. Refuses a port held by anything other than this server; re-running updates in place. `--dry-run` prints the files and commands. |
+| `service install [--port 8420] [--dry-run]` | Creates `~/.yantrikdb/api-key` if missing (owner-only, never printed) and runs `<python> -m yantrikdb_mcp --transport streamable-http --host 127.0.0.1 --port 8420` with `YANTRIKDB_API_KEY_FILE` and `YANTRIKDB_STATELESS_HTTP=1` under a systemd user unit (Linux), a launchd agent (macOS) or a logon scheduled task (Windows; falls back to the Startup folder if `schtasks` refuses). Copies `YANTRIKDB_DB_PATH`, `YANTRIKDB_EMBEDDER`, `YANTRIKDB_EMBEDDING_MODEL`, `YANTRIKDB_EMBEDDING_DIM`, `YANTRIKDB_TOOL_PROFILE` `YANTRIKDB_MCP_UPDATES` and `YANTRIKDB_STATE_LANE` from your shell into the service. Refuses a port held by anything other than this server; re-running updates in place. `--dry-run` prints the files and commands. |
 | `service status [--port]` | Authenticated MCP `initialize` against the server, plus whether the OS service is registered. Exit code 1 when the server is not answering. |
 | `service uninstall [--purge-key]` | Stops and removes the service and launcher. Keeps the database, and the key file unless `--purge-key`. |
 
@@ -287,6 +287,7 @@ auto-detects contradictions; no prompting needed.
 | `YANTRIKDB_EMBEDDING_MODEL` | Local | `all-MiniLM-L6-v2` | ONNX model name (only used when `YANTRIKDB_EMBEDDER=onnx`) |
 | `YANTRIKDB_SKILLS_WRITE_ENABLED` | All | `false` | Set `true` to allow agents to author skills via `skill(action="define")` (see [Skill substrate](#skill-substrate-v070) below) |
 | `YANTRIKDB_MCP_UPDATES` | Local | off | `1` adds `updates=<rid>` and `key=<name>` to `remember`: the new memory supersedes the version it replaces, so recall returns the current one and history keeps both. See [Versions of a fact](#versions-of-a-fact-remember-updates) and [Named facts](#named-facts-remember-key) |
+| `YANTRIKDB_STATE_LANE` | Local | off | `on` adds [current named facts](#current-named-facts-in-recall) to recall. Requires engine 0.30 and the `onnx` extra. |
 | `YANTRIKDB_WORK_PROFILE` | Local | built-in | Working-set profile JSON: the fields each line of work has. Default `status` / `next` / `blocker`. See [Working set](#working-set-sessionactioncapsule) |
 | `YANTRIKDB_WORK_MAP` | Local | `~/.yantrikdb/work-map.json` if present | `capsule --hook`: `{"<directory>": "<line id>"}`, so the line for the current repository is shown first |
 | `YANTRIKDB_OUTCOMES_WRITE_ENABLED` | All | `true` | Outcome tracking via `skill(action="outcome")`. Defaults on so the feedback loop works out of the box; set `false` to lock the outcome substrate. Added in v0.8.1 per [#8](https://github.com/yantrikos/yantrikdb-mcp/issues/8) |
@@ -369,6 +370,16 @@ remember(text="The deploy window is Thursday 09:00 UTC.", updates="<rid of the o
   - a store on the legacy read policy, where the link would hide nothing. An operator opts in with `verify_chains()` then `set_status_read_policy(True)`.
 - **Long targets:** a target over 600 characters is treated as a multi-topic note. It gets a non-hiding `advances` link and a warning instead, so its other facts stay visible.
 - **Undo:** `graph(action="record_unlink", source_rid=<new>, target_rid=<old>, link_type="supersedes")`.
+
+### Current named facts in recall
+
+For embedded stores, install `yantrikdb-mcp[onnx]` and start the server with `YANTRIKDB_STATE_LANE=on`. The first start can download the public MS MARCO TinyBERT L2 model from Hugging Face. Scoring runs locally. The setting is independent of evidence reranking and of the switch for writing named facts.
+
+A matching `recall` response begins with `current_state`, up to three entries with `key`, `value`, `as_of` (UTC creation time), and `rid`. Prefer these current values over older journal entries in `results`. The evidence list and count stay unchanged. To verify a particular value, use `memory(action="chain_head", key=...)`.
+
+The search uses the requested namespace (otherwise `default`). It reads the first 512 indexed keys, ranks by query term overlap with the name and value, breaking ties with evidence rank and recency, then scores up to eight pairs. A match needs a cross-encoder logit of at least 2. A key beyond this limit can be missed. The block skips ambiguous heads, cleared fields, and predecessors exposed by a forgotten successor. It is omitted for explicit time windows, superseded-history searches, refinements, unsupported backends, unavailable models and queries with no accepted match.
+
+Run `python benchmarks/current_state.py` for a synthetic 10,000-record comparison with known answers, unrelated questions and near misses.
 
 ### Named facts (`remember(key=)`)
 
