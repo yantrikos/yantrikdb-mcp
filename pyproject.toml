@@ -159,7 +159,9 @@ dependencies = [
 # Auto-detected when an existing 384-dim DB is opened.
 onnx = [
     "onnxruntime>=1.17.0",
-    "tokenizers>=0.15.0",
+    # tokenizers 1.0 dropped Tokenizer.encode_batch / enable_padding, which
+    # embedder.py uses; the onnx backend fails on the first remember there.
+    "tokenizers>=0.15.0,<1.0.0",
     "huggingface-hub>=0.20.0",
     "numpy>=1.24.0",
 ]
