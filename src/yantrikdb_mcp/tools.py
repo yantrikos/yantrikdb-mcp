@@ -1476,17 +1476,14 @@ def forget(
     rids: list[str] | None = None,
     ctx: Context = None,
 ) -> str:
-    """Permanently forget one or more memories. There is NO UNDO.
+    """Permanently forget one or more memories. NO UNDO: from engine 0.31 the
+    content is erased, not hidden.
 
-    From engine 0.31 the content is erased from the store, not just hidden: text,
-    metadata, vectors, revisions, and names and claims only that memory had.
-    - Forgetting a merged summary also erases the memories it was made from.
-    - Forgetting a memory that was merged removes the summary too (it may repeat
-      it) and brings the other memories back.
+    Forgetting a merged summary also erases the memories behind it. Forgetting a
+    merged memory removes the summary and brings the others back.
 
-    WHEN TO USE: When the user explicitly asks to forget something, or when it must
-    not be stored at all (a password, private data). If it is merely wrong or out
-    of date, update it instead (`correct`).
+    WHEN TO USE: the user asks to forget something, or it must not be stored (a
+    password). If it is only wrong or out of date, use `correct`.
 
     Args:
         rid: Single memory ID to erase.
@@ -1613,10 +1610,8 @@ def think(
       stats in v0.10 so stats could become read-only.)
 
     Args:
-        run_consolidation: Merge similar memories (default off). Their texts are
-            joined into one summary and the originals leave normal recall;
-            forgetting the summary erases them too. Turn it on only when the
-            user wants memories merged.
+        run_consolidation: Merge similar memories into one, hiding the originals
+            (default off; only when the user wants it).
         run_conflict_scan: Detect contradictions (default on).
         run_pattern_mining: Mine cross-domain patterns (default off, slow).
         consolidation_time_window_days: Only consolidate memories within this
