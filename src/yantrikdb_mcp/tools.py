@@ -232,6 +232,27 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _accepts(method, parameter: str) -> bool:
+    """Whether the running engine's method takes this keyword."""
+    import inspect as _inspect
+
+    try:
+        return parameter in _inspect.signature(method).parameters
+    except (ValueError, TypeError):
+        return False
+
+
+def _forget_keep_text(db, rid: str) -> bool:
+    """Take a record out of use without erasing its text.
+
+    From engine 0.31 a plain forget() erases for good. Older engines, and the
+    HTTP backend, have no switch: there forget() does what the server does.
+    """
+    if _accepts(db.forget, "erase"):
+        return db.forget(rid, erase=False)
+    return db.forget(rid)
+
+
 def _maintenance_debt(db) -> dict | None:
     """Best-effort read of the engine's maintenance-debt counters.
 
@@ -1455,15 +1476,21 @@ def forget(
     rids: list[str] | None = None,
     ctx: Context = None,
 ) -> str:
-    """Permanently forget (tombstone) one or more memories.
+    """Permanently forget one or more memories. There is NO UNDO.
 
-    WHEN TO USE: When the user explicitly asks to forget something, or when a memory
-    is clearly wrong and correction isn't appropriate. Prefer `correct` over `forget`
-    when the memory just needs updating.
+    From engine 0.31 the content is erased from the store, not just hidden: text,
+    metadata, vectors, revisions, and names and claims only that memory had.
+    - Forgetting a merged summary also erases the memories it was made from.
+    - Forgetting a memory that was merged removes the summary too (it may repeat
+      it) and brings the other memories back.
+
+    WHEN TO USE: When the user explicitly asks to forget something, or when it must
+    not be stored at all (a password, private data). If it is merely wrong or out
+    of date, update it instead (`correct`).
 
     Args:
-        rid: Single memory ID to forget.
-        rids: List of memory IDs to forget (batch mode).
+        rid: Single memory ID to erase.
+        rids: List of memory IDs to erase (batch mode).
     """
     if not rid and not rids:
         raise ToolError("rid or rids required")
@@ -1546,7 +1573,7 @@ def correct(
 
 @mcp.tool(annotations=ToolAnnotations(title="Think", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
 def think(
-    run_consolidation: bool = True,
+    run_consolidation: bool = False,
     run_conflict_scan: bool = True,
     run_pattern_mining: bool = False,
     consolidation_time_window_days: float = 7.0,
@@ -1574,8 +1601,8 @@ def think(
     entire database without blocking. Safe to call frequently.
 
     MODES:
-    - Default: incremental think() — consolidation + conflict scan + (optional)
-      pattern mining on a small batch.
+    - Default: incremental think() — conflict scan + triggers + (optional)
+      merging and pattern mining on a small batch.
     - maintenance_cycle=True: run the v0.9.0 autonomous-hygiene "sleep cycle" —
       think + burn-down-conflicts + prune-triggers + recalibrate-importance +
       backfill-entities + auto-relate (+ optional split_oversized + repair_artifacts).
@@ -1586,7 +1613,10 @@ def think(
       stats in v0.10 so stats could become read-only.)
 
     Args:
-        run_consolidation: Merge similar memories (default on).
+        run_consolidation: Merge similar memories (default off). Their texts are
+            joined into one summary and the originals leave normal recall;
+            forgetting the summary erases them too. Turn it on only when the
+            user wants memories merged.
         run_conflict_scan: Detect contradictions (default on).
         run_pattern_mining: Mine cross-domain patterns (default off, slow).
         consolidation_time_window_days: Only consolidate memories within this
@@ -1643,8 +1673,17 @@ def think(
     effective_dry = True if dry_run is None else dry_run
 
     if maintenance_cycle:
+        if _accepts(db.run_maintenance_cycle, "run_consolidation"):
+            merging = {
+                "run_think": run_consolidation or run_conflict_scan,
+                "run_consolidation": run_consolidation,
+            }
+        else:
+            # Before 0.31 the cycle's think() always merges, so leaving think
+            # out is the only way to not merge.
+            merging = {"run_think": run_consolidation}
         result = db.run_maintenance_cycle(
-            run_think=run_consolidation,
+            **merging,
             burn_down_conflicts=burn_down_conflicts,
             prune_triggers=prune_triggers_too,
             max_pending_triggers=max_pending_triggers,
@@ -3228,7 +3267,7 @@ def skill(
                              "detail": str(e), "skill_id": skill_id, "session_id": session_id})
                 raise ToolError(str(e)) from e
             try:
-                db.forget(existing_rid)
+                _forget_keep_text(db, existing_rid)
             except Exception as e:
                 raise ToolError(f"on_conflict='replace' failed to tombstone {existing_rid}: {e}") from e
 
