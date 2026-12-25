@@ -73,7 +73,7 @@ time is often a stale revision; chain_head returns the actual current value.
 
 ## 3. END OF SUBSTANTIAL WORK — conditional
 Only when the session was long or changed state (not every chat):
-- `think` to consolidate + detect conflicts. If it surfaces conflicts, use
+- `think` to detect conflicts. If it surfaces conflicts, use
   `conflict(action="resolve", ...)` or ask the user.
 - Optionally `remember(summary="...")` to atomize a session summary into
   linked facts.

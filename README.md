@@ -348,7 +348,7 @@ The server injects a golden-path playbook into the agent's system prompt. Since 
 
 1. **Cold start — one call.** `session(action="digest")` returns a single briefing (narrative chain head, open decisions, unresolved conflicts, pending triggers, stale high-importance memories) — replacing several separate `recall`/`temporal` calls at conversation start. Then `recall` only for the specific thing the current message is about.
 2. **During work — capture as you go.** New durable fact → `remember`; a stored fact changed → `correct` (keeps history, avoids contradictions); relationship learned → `graph(action="relate")`.
-3. **End of substantial work — conditional.** Only when the session was long or state-changing: `think` to consolidate + detect conflicts. Short/read-only exchanges need no end step.
+3. **End of substantial work — conditional.** Only when the session was long or state-changing: `think` to detect conflicts. Short/read-only exchanges need no end step.
 
 ### Versions of a fact (`remember(updates=)`)
 
@@ -428,9 +428,9 @@ Without `--port`/`--url` it opens `YANTRIKDB_DB_PATH` itself (never creating it)
 |---|---|---|
 | `remember` | single / batch | Store memories — decisions, preferences, facts, corrections |
 | `recall` | search / refine / feedback | Semantic search, refinement, and retrieval feedback |
-| `forget` | single / batch | Tombstone memories |
+| `forget` | single / batch | Erase memories for good (engine 0.31+; older engines hide them) |
 | `correct` | — | Fix incorrect memory (preserves history) |
-| `think` | — | Consolidation + conflict detection + pattern mining |
+| `think` | — | Conflict detection and triggers; merging similar memories and pattern mining on request |
 | `memory` | get / list / search / update_importance / archive / hydrate / feedback / chain_head / history | Manage individual memories, keyword search, current values and history |
 | `graph` | relate / edges / link / search / profile / depth | Knowledge graph operations |
 | `conflict` | list / get / resolve / reclassify | Handle contradictions and teach substitution patterns |
@@ -613,7 +613,7 @@ The YantrikDB engine is Rust ([crates.io: yantrikdb](https://crates.io/crates/ya
 | Contradiction detection | ✅ autonomous | ❌ | ❌ | ❌ | ❌ |
 | Procedural memory | ✅ effectiveness-ranked | ❌ | partial | ❌ | ❌ |
 | Skill substrate (schema-validated) | ✅ with 7 defense layers | ❌ | ❌ | ❌ | ❌ |
-| Autonomous consolidation (`think`) | ✅ | ❌ | partial | ✅ | ❌ |
+| Consolidation (`think`, on request) | ✅ | ❌ | partial | ✅ | ❌ |
 | Temporal decay + half-life | ✅ biological model | ❌ | ❌ | ❌ | ❌ |
 | Proactive triggers | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Personality traits derivation | ✅ from memory patterns | ❌ | ❌ | ❌ | ❌ |

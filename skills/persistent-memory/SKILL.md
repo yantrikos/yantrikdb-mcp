@@ -87,7 +87,7 @@ than a chat companion:
 ## End of substantial work — conditional
 
 Only when the session was long or changed real state: call `think` to
-consolidate and surface contradictions. If it reports conflicts, resolve them
+surface contradictions. If it reports conflicts, resolve them
 with `conflict` `action="resolve"` or ask the user — do not leave a
 contradiction for the next session to trip over. Short read-only sessions
 skip this.
