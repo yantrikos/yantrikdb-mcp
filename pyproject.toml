@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yantrikdb-mcp"
-version = "0.35.0"
+version = "0.36.0"
 description = "Persistent cognitive memory for AI agents — drop-in MCP server for Claude Code, Cursor, and Windsurf with temporal decay, contradiction detection, and a knowledge graph, backed by the YantrikDB Rust engine."
 readme = "README.md"
 license = "MIT"
@@ -135,7 +135,8 @@ dependencies = [
     # 0.31 erases what is forgotten and merges nothing unless asked. A store it
     # has opened must not go back to an older engine: that one still opens it,
     # but what it forgets keeps its text.
-    "yantrikdb>=0.15.4,<0.32.0",
+    # 0.32 changes no database format; 0.31 still opens a store it has used.
+    "yantrikdb>=0.15.4,<0.33.0",
     # D3 firewall, same rule as the engine pin above — and for the same
     # reason, learned the same way. `mcp[cli]>=1.2.0` was UNBOUNDED, so the
     # day the SDK shipped 2.0.0 it removed `mcp.server.fastmcp` and every
